@@ -152,7 +152,7 @@ def get_moe_topk_gate_forward_kernel_asc(
                         if fix_routing_mask_exists:
                             if active and fix_routing_mask_ub[row]:
                                 fixed_idx = S.vgather2(unmapped_idx_ub[row, 0], T.reinterpret(S.vmuls(lanes, 2), 'uint32x64'), topk_lanes)
-                                invalid_idx = S.vcmps(fixed_idx, 0, topk_lanes, op='lt')
+                                invalid_idx = S.vcmps(T.reinterpret(fixed_idx, 'uint32x64'), T.uint32(num_routed_experts), topk_lanes, op='ge')
                                 invalid = S.vmax(invalid, S.vsel(S.vdup(1, T.int32), zeros, invalid_idx))
                         active_lanes = S.vcmps(S.vdup(T.cast(active, T.int32), T.int32), 0, op='ne')
                         for j in (T.unroll(num_vregs, unroll_factor=1) if fix_routing_mask_exists else T.serial(num_vregs)):
@@ -234,8 +234,9 @@ def get_moe_topk_gate_forward_kernel_asc(
                                     for i in T.unroll(num_aligned_experts // warp_size, explicit=True):
                                         scores_local[i] = T.if_then_else(winner_idx == i * warp_size + lane_idx, -T.infinity(T.float32), scores_local[i])
                             if lane_idx < num_topk:
-                                weight = scores_wo_bias_ub[row, T.max(topk_idx_var, 0)]
                                 unmapped = topk_idx_var
+                                topk_idx_var = T.min(T.max(topk_idx_var, 0), num_routed_experts - 1)
+                                weight = scores_wo_bias_ub[row, topk_idx_var]
                             weight_sum = T.warp_reduce_sum(weight)
                             denominator = weight_sum + 1e-20
                             # Compare adjacent floats by division residual to refine the normalized weight.
