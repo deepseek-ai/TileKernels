@@ -11,6 +11,7 @@ from tile_kernels.testing.generator import generate_hidden_sizes, generate_num_t
 from tile_kernels.testing.numeric import assert_equal, count_bytes, check_bias
 from tile_kernels.testing.quant import quant_level_rank
 from tile_kernels.quant import cast
+from tile_kernels.quant.stochastic_rounding import is_stochastic_rounding_supported
 
 os.environ['TILELANG_PRINT_ON_COMPILATION'] = '0'
 
@@ -84,6 +85,8 @@ def test_cast(params):
 
 @pytest.mark.parametrize('params', [p for p in generate_test_params(get_test_level()) if p['stochastic_rounding']], ids=make_param_id)
 def test_cast_stochastic(params):
+    if not is_stochastic_rounding_supported():
+        pytest.skip("stochastic rounding requires an SM100a/SM103a GPU")
     x, base_args = generate_test_data(params)
     func_stochastic = lambda: cast(**base_args, stochastic_rounding=True)
     func_nearest = lambda x: cast_ref(x, base_args['dtype'])
@@ -144,3 +147,12 @@ def test_cast_benchmark(benchmark_timer, benchmark_record, params):
         time_us=t_us,
         bandwidth_gbs=num_bytes / t_us / 1e3,
     )
+
+
+
+def test_stochastic_rounding_unsupported_arch():
+    if is_stochastic_rounding_supported():
+        pytest.skip("this test covers the unsupported-architecture guard")
+    x = torch.zeros(4, device="cuda")
+    with pytest.raises(NotImplementedError, match="SM100a/SM103a"):
+        cast(x, torch.bfloat16, stochastic_rounding=True)

@@ -4,6 +4,7 @@ from typing import Optional
 from tile_kernels.config import get_num_vec_cores, is_ascend
 from tile_kernels.quant.common import *
 from tile_kernels.quant.per_token_cast_cuda import get_per_token_cast_kernel_cuda
+from tile_kernels.quant.stochastic_rounding import is_stochastic_rounding_supported
 
 
 def per_token_cast_impl(
@@ -23,6 +24,11 @@ def per_token_cast_impl(
 ) -> Union[torch.Tensor, QuantTensor]:
     SMALL_BATCH_THRESHOLD = 4096
     assert fmt in ('e4m3', 'e2m1')
+    if stochastic_cast and not is_stochastic_rounding_supported():
+        raise NotImplementedError(
+            "stochastic rounding requires an SM100a/SM103a GPU (hardware cvt.rs); "
+            f"found compute capability {torch.cuda.get_device_capability()}"
+        )
 
     x, x_sf, in_config = get_cast_input_and_config(x, x_block_size)
     assert num_per_channels in (16, 32), 'num_per_channels must be 16 or 32'

@@ -3,6 +3,7 @@ from tilelang import language as T
 
 from tile_kernels.quant.cast_cuda import get_cast_kernel_cuda
 from tile_kernels.config import get_num_vec_cores, is_ascend
+from tile_kernels.quant.stochastic_rounding import is_stochastic_rounding_supported
 
 
 def cast(
@@ -27,6 +28,11 @@ def cast(
     n = x.numel()
 
     if stochastic_rounding:
+        if not is_stochastic_rounding_supported():
+            raise NotImplementedError(
+                "stochastic rounding requires an SM100a/SM103a GPU (hardware cvt.rs); "
+                f"found compute capability {torch.cuda.get_device_capability()}"
+            )
         assert (x_dtype, y_dtype) in [(T.float32, T.bfloat16), (T.float32, T.float8_e4m3fn), (T.bfloat16, T.float8_e4m3fn)], (
             f'stochastic rounding has not support casting from {x_dtype} to {y_dtype} yet'
         )

@@ -1,5 +1,14 @@
 from tile_kernels.config import is_ascend
 
+import torch
+
+
+def is_stochastic_rounding_supported() -> bool:
+    """Whether the device has hardware stochastic rounding for narrowing casts."""
+    if is_ascend():
+        return True
+    return torch.cuda.get_device_capability() in ((10, 0), (10, 3))
+
 if is_ascend():
     from tilelang.ascend import language as T
     from tilelang.ascend.language import simd as S
