@@ -11,6 +11,7 @@ from tile_kernels.utils import str_to_dtype
 from tile_kernels.testing.numeric import assert_equal, count_bytes, check_bias
 from tile_kernels.testing.generator import generate_hidden_sizes, generate_num_tokens, get_test_level
 from tile_kernels.testing.quant import clear_unused_sf, quant_level_rank
+from tile_kernels.quant.stochastic_rounding import is_stochastic_rounding_supported
 
 # Disable TileLang prints
 os.environ['TILELANG_PRINT_ON_COMPILATION'] = '0'
@@ -184,6 +185,8 @@ def test_set_amax_clamp_for_quant():
 def test_per_token_cast_stochastic(params):
     if is_ascend() and params['fmt'] != 'e4m3':
         pytest.skip('Ascend per_token_cast with stochastic rounding only supports E4M3 output')
+    if not is_stochastic_rounding_supported():
+        pytest.skip("stochastic rounding requires an SM100a/SM103a GPU")
     hidden = params['hidden']
     num_per_channels = params['num_per_channels']
     use_packed_ue8m0 = params['use_packed_ue8m0']
@@ -270,6 +273,8 @@ def test_per_token_cast_benchmark(benchmark_timer, benchmark_record, params):
 def test_per_token_cast_stochastic_benchmark(benchmark_timer, benchmark_record, params):
     if is_ascend() and params['fmt'] != 'e4m3':
         pytest.skip('Ascend per_token_cast with stochastic rounding only supports E4M3 output')
+    if not is_stochastic_rounding_supported():
+        pytest.skip("stochastic rounding requires an SM100a/SM103a GPU")
     num_per_channels = params['num_per_channels']
 
     x, _, base_args, _ = generate_test_data(params)
