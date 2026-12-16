@@ -16,9 +16,13 @@ else:
 
 
 @functools.lru_cache(maxsize=8)
+def _get_best_vectorize_size(dtype: T.dtype, sm_major: int) -> int:
+    return (16 if sm_major < 10 else 32) // dtype.bytes
+
+
 def get_best_vectorize_size(dtype: T.dtype) -> int:
     major, _ = torch.cuda.get_device_capability()
-    return (16 if major < 10 else 32) // dtype.bytes
+    return _get_best_vectorize_size(dtype, major)
 
 
 @dataclass(frozen=True)
