@@ -5,6 +5,7 @@ from tilelang.ascend.language import simd as S
 
 from tile_kernels.config import get_max_ub_per_vector_core
 from tile_kernels.mhc.common_asc import _VEC, _load_f32, _store_f32
+from tile_kernels.mhc.sinkhorn_asc import _load_aos16_to_soa, _soa_mask, _store_soa_to_aos16
 
 _PARTIAL_VERSIONS = 2
 
@@ -36,16 +37,6 @@ def _partial_chunk(
 
 def _u32_index(index_i32):
     return T.reinterpret(index_i32, 'uint32x64')
-
-
-def _row_reduce(mat, mask_lo, mask_hi, bcast_idx2):
-    """Row reduce: vcgadd ×2 + vselr ×2 + vsel → broadcast row sum."""
-    return S.vsel(S.vselr(S.vcgadd(mat, mask_lo), bcast_idx2), S.vselr(S.vcgadd(mat, mask_hi), bcast_idx2), mask_lo)
-
-
-def _row_max(mat, mask_lo, mask_hi, bcast_idx2):
-    """Row max: vcgmax ×2 + vselr ×2 + vsel → broadcast row max."""
-    return S.vsel(S.vselr(S.vcgmax(mat, mask_lo), bcast_idx2), S.vselr(S.vcgmax(mat, mask_hi), bcast_idx2), mask_lo)
 
 
 @tilelang.jit
@@ -277,156 +268,226 @@ def mhc_pre_big_fuse_fwd_asc(
                 S.mem_bar('VST_VLD')
 
                 ##################################################################
-                # _mhc_sinkhorn_fwd (4 tokens packed per VR, copied from sinkhorn_asc)
-                mask2 = mask
-                idx = S.vci(T.int32(0), T.int32)
-                const_7 = S.vdup(T.int32(7), T.int32, mask2)
-                mod8 = S.vand(idx, const_7, mask2)
-                mask_lo = S.vcmps(mod8, T.int32(4), mask2, 'lt')
-                mask_hi = S.vcmps(mod8, T.int32(4), mask2, 'ge')
+                # _mhc_sinkhorn_fwd (register-resident SoA layout, matching sinkhorn_asc)
+                assert tb in (4, 8, 16, 32, 64), f'Unsupported token_block for SoA Sinkhorn: {tb}'
+                mask_sink = _soa_mask(tb)
+                one_sink = S.vdup(T.float32(1.0), T.float32, mask_sink)
 
-                two = T.int32(2)
-                three = T.int32(3)
-                four = T.int32(4)
-                const_15 = S.vdup(T.int32(15), T.int32, mask2)
-                token2 = S.vshls(S.vshrs(idx, four, mask2), T.int32(1), mask2)
-                local = S.vand(idx, const_15, mask2)
-                local_div8 = S.vshrs(local, three, mask2)
-                bcast_idx2 = S.vadd(token2, local_div8, mask2)
+                x00 = S.alloc_var(T.float32)
+                x01 = S.alloc_var(T.float32)
+                x02 = S.alloc_var(T.float32)
+                x03 = S.alloc_var(T.float32)
+                x10 = S.alloc_var(T.float32)
+                x11 = S.alloc_var(T.float32)
+                x12 = S.alloc_var(T.float32)
+                x13 = S.alloc_var(T.float32)
+                x20 = S.alloc_var(T.float32)
+                x21 = S.alloc_var(T.float32)
+                x22 = S.alloc_var(T.float32)
+                x23 = S.alloc_var(T.float32)
+                x30 = S.alloc_var(T.float32)
+                x31 = S.alloc_var(T.float32)
+                x32 = S.alloc_var(T.float32)
+                x33 = S.alloc_var(T.float32)
 
-                token_base_tidx = S.vshls(S.vshrs(idx, four, mask2), four, mask2)
-                col = S.vand(idx, S.vdup(T.int32(3), T.int32, mask2), mask2)
-                col4 = S.vshls(col, two, mask2)
-                t_idx = S.vadd(S.vadd(token_base_tidx, col4, mask2), S.vshrs(local, two, mask2), mask2)
+                (
+                    x00,
+                    x01,
+                    x02,
+                    x03,
+                    x10,
+                    x11,
+                    x12,
+                    x13,
+                    x20,
+                    x21,
+                    x22,
+                    x23,
+                    x30,
+                    x31,
+                    x32,
+                    x33,
+                ) = _load_aos16_to_soa(comb_in_ub, tb)
 
-                cur_a = S.alloc_var(T.float32)
-                cur_b = S.alloc_var(T.float32)
-                cur_c = S.alloc_var(T.float32)
-                cur_d = S.alloc_var(T.float32)
-                for g in range(tb // 16):
-                    g0 = 4 * g
-                    mat_a_0 = S.vld(comb_in_ub[g0 * 4, 0])
-                    mat_b_0 = S.vld(comb_in_ub[(g0 + 1) * 4, 0])
-                    mat_c_0 = S.vld(comb_in_ub[(g0 + 2) * 4, 0])
-                    mat_d_0 = S.vld(comb_in_ub[(g0 + 3) * 4, 0])
+                m0 = S.vmax(S.vmax(x00, x01, mask_sink), S.vmax(x02, x03, mask_sink), mask_sink)
+                m1 = S.vmax(S.vmax(x10, x11, mask_sink), S.vmax(x12, x13, mask_sink), mask_sink)
+                m2 = S.vmax(S.vmax(x20, x21, mask_sink), S.vmax(x22, x23, mask_sink), mask_sink)
+                m3 = S.vmax(S.vmax(x30, x31, mask_sink), S.vmax(x32, x33, mask_sink), mask_sink)
 
-                    rmax_a = _row_max(mat_a_0, mask_lo, mask_hi, bcast_idx2)
-                    rmax_b = _row_max(mat_b_0, mask_lo, mask_hi, bcast_idx2)
-                    rmax_c = _row_max(mat_c_0, mask_lo, mask_hi, bcast_idx2)
-                    rmax_d = _row_max(mat_d_0, mask_lo, mask_hi, bcast_idx2)
-                    mat_a_1 = S.vexpdif(mat_a_0, rmax_a, mask2)
-                    mat_b_1 = S.vexpdif(mat_b_0, rmax_b, mask2)
-                    mat_c_1 = S.vexpdif(mat_c_0, rmax_c, mask2)
-                    mat_d_1 = S.vexpdif(mat_d_0, rmax_d, mask2)
-                    rsum_a = _row_reduce(mat_a_1, mask_lo, mask_hi, bcast_idx2)
-                    rsum_b = _row_reduce(mat_b_1, mask_lo, mask_hi, bcast_idx2)
-                    rsum_c = _row_reduce(mat_c_1, mask_lo, mask_hi, bcast_idx2)
-                    rsum_d = _row_reduce(mat_d_1, mask_lo, mask_hi, bcast_idx2)
-                    mat_a_2 = S.vdiv(mat_a_1, rsum_a, mask2)
-                    mat_b_2 = S.vdiv(mat_b_1, rsum_b, mask2)
-                    mat_c_2 = S.vdiv(mat_c_1, rsum_c, mask2)
-                    mat_d_2 = S.vdiv(mat_d_1, rsum_d, mask2)
-                    mat_a_3 = S.vadds(mat_a_2, T.float32(mhc_sinkhorn_eps), mask2)
-                    mat_b_3 = S.vadds(mat_b_2, T.float32(mhc_sinkhorn_eps), mask2)
-                    mat_c_3 = S.vadds(mat_c_2, T.float32(mhc_sinkhorn_eps), mask2)
-                    mat_d_3 = S.vadds(mat_d_2, T.float32(mhc_sinkhorn_eps), mask2)
+                x00 = S.vexpdif(x00, m0, mask_sink)
+                x01 = S.vexpdif(x01, m0, mask_sink)
+                x02 = S.vexpdif(x02, m0, mask_sink)
+                x03 = S.vexpdif(x03, m0, mask_sink)
+                x10 = S.vexpdif(x10, m1, mask_sink)
+                x11 = S.vexpdif(x11, m1, mask_sink)
+                x12 = S.vexpdif(x12, m1, mask_sink)
+                x13 = S.vexpdif(x13, m1, mask_sink)
+                x20 = S.vexpdif(x20, m2, mask_sink)
+                x21 = S.vexpdif(x21, m2, mask_sink)
+                x22 = S.vexpdif(x22, m2, mask_sink)
+                x23 = S.vexpdif(x23, m2, mask_sink)
+                x30 = S.vexpdif(x30, m3, mask_sink)
+                x31 = S.vexpdif(x31, m3, mask_sink)
+                x32 = S.vexpdif(x32, m3, mask_sink)
+                x33 = S.vexpdif(x33, m3, mask_sink)
 
-                    tr_a = S.vselr(mat_a_3, t_idx)
-                    tr_b = S.vselr(mat_b_3, t_idx)
-                    tr_c = S.vselr(mat_c_3, t_idx)
-                    tr_d = S.vselr(mat_d_3, t_idx)
-                    csum_a = S.vsel(
-                        S.vselr(S.vcgadd(tr_a, mask_lo), bcast_idx2),
-                        S.vselr(S.vcgadd(tr_a, mask_hi), bcast_idx2),
-                        mask_lo,
+                ir0 = S.vdiv(one_sink, S.vadd(S.vadd(x00, x01, mask_sink), S.vadd(x02, x03, mask_sink), mask_sink), mask_sink)
+                ir1 = S.vdiv(one_sink, S.vadd(S.vadd(x10, x11, mask_sink), S.vadd(x12, x13, mask_sink), mask_sink), mask_sink)
+                ir2 = S.vdiv(one_sink, S.vadd(S.vadd(x20, x21, mask_sink), S.vadd(x22, x23, mask_sink), mask_sink), mask_sink)
+                ir3 = S.vdiv(one_sink, S.vadd(S.vadd(x30, x31, mask_sink), S.vadd(x32, x33, mask_sink), mask_sink), mask_sink)
+
+                x00 = S.vadds(S.vmul(x00, ir0, mask_sink), T.float32(mhc_sinkhorn_eps), mask_sink)
+                x01 = S.vadds(S.vmul(x01, ir0, mask_sink), T.float32(mhc_sinkhorn_eps), mask_sink)
+                x02 = S.vadds(S.vmul(x02, ir0, mask_sink), T.float32(mhc_sinkhorn_eps), mask_sink)
+                x03 = S.vadds(S.vmul(x03, ir0, mask_sink), T.float32(mhc_sinkhorn_eps), mask_sink)
+                x10 = S.vadds(S.vmul(x10, ir1, mask_sink), T.float32(mhc_sinkhorn_eps), mask_sink)
+                x11 = S.vadds(S.vmul(x11, ir1, mask_sink), T.float32(mhc_sinkhorn_eps), mask_sink)
+                x12 = S.vadds(S.vmul(x12, ir1, mask_sink), T.float32(mhc_sinkhorn_eps), mask_sink)
+                x13 = S.vadds(S.vmul(x13, ir1, mask_sink), T.float32(mhc_sinkhorn_eps), mask_sink)
+                x20 = S.vadds(S.vmul(x20, ir2, mask_sink), T.float32(mhc_sinkhorn_eps), mask_sink)
+                x21 = S.vadds(S.vmul(x21, ir2, mask_sink), T.float32(mhc_sinkhorn_eps), mask_sink)
+                x22 = S.vadds(S.vmul(x22, ir2, mask_sink), T.float32(mhc_sinkhorn_eps), mask_sink)
+                x23 = S.vadds(S.vmul(x23, ir2, mask_sink), T.float32(mhc_sinkhorn_eps), mask_sink)
+                x30 = S.vadds(S.vmul(x30, ir3, mask_sink), T.float32(mhc_sinkhorn_eps), mask_sink)
+                x31 = S.vadds(S.vmul(x31, ir3, mask_sink), T.float32(mhc_sinkhorn_eps), mask_sink)
+                x32 = S.vadds(S.vmul(x32, ir3, mask_sink), T.float32(mhc_sinkhorn_eps), mask_sink)
+                x33 = S.vadds(S.vmul(x33, ir3, mask_sink), T.float32(mhc_sinkhorn_eps), mask_sink)
+
+                ic0 = S.vdiv(
+                    one_sink,
+                    S.vadds(S.vadd(S.vadd(x00, x10, mask_sink), S.vadd(x20, x30, mask_sink), mask_sink), T.float32(mhc_sinkhorn_eps), mask_sink),
+                    mask_sink,
+                )
+                ic1 = S.vdiv(
+                    one_sink,
+                    S.vadds(S.vadd(S.vadd(x01, x11, mask_sink), S.vadd(x21, x31, mask_sink), mask_sink), T.float32(mhc_sinkhorn_eps), mask_sink),
+                    mask_sink,
+                )
+                ic2 = S.vdiv(
+                    one_sink,
+                    S.vadds(S.vadd(S.vadd(x02, x12, mask_sink), S.vadd(x22, x32, mask_sink), mask_sink), T.float32(mhc_sinkhorn_eps), mask_sink),
+                    mask_sink,
+                )
+                ic3 = S.vdiv(
+                    one_sink,
+                    S.vadds(S.vadd(S.vadd(x03, x13, mask_sink), S.vadd(x23, x33, mask_sink), mask_sink), T.float32(mhc_sinkhorn_eps), mask_sink),
+                    mask_sink,
+                )
+
+                x00 = S.vmul(x00, ic0, mask_sink)
+                x10 = S.vmul(x10, ic0, mask_sink)
+                x20 = S.vmul(x20, ic0, mask_sink)
+                x30 = S.vmul(x30, ic0, mask_sink)
+                x01 = S.vmul(x01, ic1, mask_sink)
+                x11 = S.vmul(x11, ic1, mask_sink)
+                x21 = S.vmul(x21, ic1, mask_sink)
+                x31 = S.vmul(x31, ic1, mask_sink)
+                x02 = S.vmul(x02, ic2, mask_sink)
+                x12 = S.vmul(x12, ic2, mask_sink)
+                x22 = S.vmul(x22, ic2, mask_sink)
+                x32 = S.vmul(x32, ic2, mask_sink)
+                x03 = S.vmul(x03, ic3, mask_sink)
+                x13 = S.vmul(x13, ic3, mask_sink)
+                x23 = S.vmul(x23, ic3, mask_sink)
+                x33 = S.vmul(x33, ic3, mask_sink)
+
+                for _step in range(sinkhorn_repeat - 1):
+                    ir0 = S.vdiv(
+                        one_sink,
+                        S.vadds(S.vadd(S.vadd(x00, x01, mask_sink), S.vadd(x02, x03, mask_sink), mask_sink), T.float32(mhc_sinkhorn_eps), mask_sink),
+                        mask_sink,
                     )
-                    csum_b = S.vsel(
-                        S.vselr(S.vcgadd(tr_b, mask_lo), bcast_idx2),
-                        S.vselr(S.vcgadd(tr_b, mask_hi), bcast_idx2),
-                        mask_lo,
+                    ir1 = S.vdiv(
+                        one_sink,
+                        S.vadds(S.vadd(S.vadd(x10, x11, mask_sink), S.vadd(x12, x13, mask_sink), mask_sink), T.float32(mhc_sinkhorn_eps), mask_sink),
+                        mask_sink,
                     )
-                    csum_c = S.vsel(
-                        S.vselr(S.vcgadd(tr_c, mask_lo), bcast_idx2),
-                        S.vselr(S.vcgadd(tr_c, mask_hi), bcast_idx2),
-                        mask_lo,
+                    ir2 = S.vdiv(
+                        one_sink,
+                        S.vadds(S.vadd(S.vadd(x20, x21, mask_sink), S.vadd(x22, x23, mask_sink), mask_sink), T.float32(mhc_sinkhorn_eps), mask_sink),
+                        mask_sink,
                     )
-                    csum_d = S.vsel(
-                        S.vselr(S.vcgadd(tr_d, mask_lo), bcast_idx2),
-                        S.vselr(S.vcgadd(tr_d, mask_hi), bcast_idx2),
-                        mask_lo,
+                    ir3 = S.vdiv(
+                        one_sink,
+                        S.vadds(S.vadd(S.vadd(x30, x31, mask_sink), S.vadd(x32, x33, mask_sink), mask_sink), T.float32(mhc_sinkhorn_eps), mask_sink),
+                        mask_sink,
                     )
-                    tr_a = S.vdiv(tr_a, S.vadds(csum_a, T.float32(mhc_sinkhorn_eps), mask2), mask2)
-                    tr_b = S.vdiv(tr_b, S.vadds(csum_b, T.float32(mhc_sinkhorn_eps), mask2), mask2)
-                    tr_c = S.vdiv(tr_c, S.vadds(csum_c, T.float32(mhc_sinkhorn_eps), mask2), mask2)
-                    tr_d = S.vdiv(tr_d, S.vadds(csum_d, T.float32(mhc_sinkhorn_eps), mask2), mask2)
-                    cur_a = S.vselr(tr_a, t_idx)
-                    cur_b = S.vselr(tr_b, t_idx)
-                    cur_c = S.vselr(tr_c, t_idx)
-                    cur_d = S.vselr(tr_d, t_idx)
 
-                    for _step in range(sinkhorn_repeat - 1):
-                        rsum_a = S.vsel(
-                            S.vselr(S.vcgadd(cur_a, mask_lo), bcast_idx2),
-                            S.vselr(S.vcgadd(cur_a, mask_hi), bcast_idx2),
-                            mask_lo,
-                        )
-                        rsum_b = S.vsel(
-                            S.vselr(S.vcgadd(cur_b, mask_lo), bcast_idx2),
-                            S.vselr(S.vcgadd(cur_b, mask_hi), bcast_idx2),
-                            mask_lo,
-                        )
-                        rsum_c = S.vsel(
-                            S.vselr(S.vcgadd(cur_c, mask_lo), bcast_idx2),
-                            S.vselr(S.vcgadd(cur_c, mask_hi), bcast_idx2),
-                            mask_lo,
-                        )
-                        rsum_d = S.vsel(
-                            S.vselr(S.vcgadd(cur_d, mask_lo), bcast_idx2),
-                            S.vselr(S.vcgadd(cur_d, mask_hi), bcast_idx2),
-                            mask_lo,
-                        )
-                        cur_a = S.vdiv(cur_a, S.vadds(rsum_a, T.float32(mhc_sinkhorn_eps), mask2), mask2)
-                        cur_b = S.vdiv(cur_b, S.vadds(rsum_b, T.float32(mhc_sinkhorn_eps), mask2), mask2)
-                        cur_c = S.vdiv(cur_c, S.vadds(rsum_c, T.float32(mhc_sinkhorn_eps), mask2), mask2)
-                        cur_d = S.vdiv(cur_d, S.vadds(rsum_d, T.float32(mhc_sinkhorn_eps), mask2), mask2)
+                    x00 = S.vmul(x00, ir0, mask_sink)
+                    x01 = S.vmul(x01, ir0, mask_sink)
+                    x02 = S.vmul(x02, ir0, mask_sink)
+                    x03 = S.vmul(x03, ir0, mask_sink)
+                    x10 = S.vmul(x10, ir1, mask_sink)
+                    x11 = S.vmul(x11, ir1, mask_sink)
+                    x12 = S.vmul(x12, ir1, mask_sink)
+                    x13 = S.vmul(x13, ir1, mask_sink)
+                    x20 = S.vmul(x20, ir2, mask_sink)
+                    x21 = S.vmul(x21, ir2, mask_sink)
+                    x22 = S.vmul(x22, ir2, mask_sink)
+                    x23 = S.vmul(x23, ir2, mask_sink)
+                    x30 = S.vmul(x30, ir3, mask_sink)
+                    x31 = S.vmul(x31, ir3, mask_sink)
+                    x32 = S.vmul(x32, ir3, mask_sink)
+                    x33 = S.vmul(x33, ir3, mask_sink)
 
-                        tr_a = S.vselr(cur_a, t_idx)
-                        tr_b = S.vselr(cur_b, t_idx)
-                        tr_c = S.vselr(cur_c, t_idx)
-                        tr_d = S.vselr(cur_d, t_idx)
-                        csum_a = S.vsel(
-                            S.vselr(S.vcgadd(tr_a, mask_lo), bcast_idx2),
-                            S.vselr(S.vcgadd(tr_a, mask_hi), bcast_idx2),
-                            mask_lo,
-                        )
-                        csum_b = S.vsel(
-                            S.vselr(S.vcgadd(tr_b, mask_lo), bcast_idx2),
-                            S.vselr(S.vcgadd(tr_b, mask_hi), bcast_idx2),
-                            mask_lo,
-                        )
-                        csum_c = S.vsel(
-                            S.vselr(S.vcgadd(tr_c, mask_lo), bcast_idx2),
-                            S.vselr(S.vcgadd(tr_c, mask_hi), bcast_idx2),
-                            mask_lo,
-                        )
-                        csum_d = S.vsel(
-                            S.vselr(S.vcgadd(tr_d, mask_lo), bcast_idx2),
-                            S.vselr(S.vcgadd(tr_d, mask_hi), bcast_idx2),
-                            mask_lo,
-                        )
-                        tr_a = S.vdiv(tr_a, S.vadds(csum_a, T.float32(mhc_sinkhorn_eps), mask2), mask2)
-                        tr_b = S.vdiv(tr_b, S.vadds(csum_b, T.float32(mhc_sinkhorn_eps), mask2), mask2)
-                        tr_c = S.vdiv(tr_c, S.vadds(csum_c, T.float32(mhc_sinkhorn_eps), mask2), mask2)
-                        tr_d = S.vdiv(tr_d, S.vadds(csum_d, T.float32(mhc_sinkhorn_eps), mask2), mask2)
-                        cur_a = S.vselr(tr_a, t_idx)
-                        cur_b = S.vselr(tr_b, t_idx)
-                        cur_c = S.vselr(tr_c, t_idx)
-                        cur_d = S.vselr(tr_d, t_idx)
+                    ic0 = S.vdiv(
+                        one_sink,
+                        S.vadds(S.vadd(S.vadd(x00, x10, mask_sink), S.vadd(x20, x30, mask_sink), mask_sink), T.float32(mhc_sinkhorn_eps), mask_sink),
+                        mask_sink,
+                    )
+                    ic1 = S.vdiv(
+                        one_sink,
+                        S.vadds(S.vadd(S.vadd(x01, x11, mask_sink), S.vadd(x21, x31, mask_sink), mask_sink), T.float32(mhc_sinkhorn_eps), mask_sink),
+                        mask_sink,
+                    )
+                    ic2 = S.vdiv(
+                        one_sink,
+                        S.vadds(S.vadd(S.vadd(x02, x12, mask_sink), S.vadd(x22, x32, mask_sink), mask_sink), T.float32(mhc_sinkhorn_eps), mask_sink),
+                        mask_sink,
+                    )
+                    ic3 = S.vdiv(
+                        one_sink,
+                        S.vadds(S.vadd(S.vadd(x03, x13, mask_sink), S.vadd(x23, x33, mask_sink), mask_sink), T.float32(mhc_sinkhorn_eps), mask_sink),
+                        mask_sink,
+                    )
 
-                    S.vsts(comb_in_ub[g0 * 4, 0], cur_a, mask2)
-                    S.vsts(comb_in_ub[(g0 + 1) * 4, 0], cur_b, mask2)
-                    S.vsts(comb_in_ub[(g0 + 2) * 4, 0], cur_c, mask2)
-                    S.vsts(comb_in_ub[(g0 + 3) * 4, 0], cur_d, mask2)
+                    x00 = S.vmul(x00, ic0, mask_sink)
+                    x10 = S.vmul(x10, ic0, mask_sink)
+                    x20 = S.vmul(x20, ic0, mask_sink)
+                    x30 = S.vmul(x30, ic0, mask_sink)
+                    x01 = S.vmul(x01, ic1, mask_sink)
+                    x11 = S.vmul(x11, ic1, mask_sink)
+                    x21 = S.vmul(x21, ic1, mask_sink)
+                    x31 = S.vmul(x31, ic1, mask_sink)
+                    x02 = S.vmul(x02, ic2, mask_sink)
+                    x12 = S.vmul(x12, ic2, mask_sink)
+                    x22 = S.vmul(x22, ic2, mask_sink)
+                    x32 = S.vmul(x32, ic2, mask_sink)
+                    x03 = S.vmul(x03, ic3, mask_sink)
+                    x13 = S.vmul(x13, ic3, mask_sink)
+                    x23 = S.vmul(x23, ic3, mask_sink)
+                    x33 = S.vmul(x33, ic3, mask_sink)
+
+                _store_soa_to_aos16(
+                    comb_in_ub,
+                    tb,
+                    x00,
+                    x01,
+                    x02,
+                    x03,
+                    x10,
+                    x11,
+                    x12,
+                    x13,
+                    x20,
+                    x21,
+                    x22,
+                    x23,
+                    x30,
+                    x31,
+                    x32,
+                    x33,
+                )
 
             T.copy(post_ub[:, 0:mhc], post_mix[token_base : token_base + tb, 0:mhc])
             T.copy(comb_in_ub, comb_mix[token_base : token_base + tb, 0:mhc2])
