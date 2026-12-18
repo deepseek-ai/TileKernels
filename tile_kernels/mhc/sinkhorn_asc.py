@@ -6,6 +6,22 @@ from tile_kernels.config import get_max_ub_per_vector_core
 from tile_kernels.mhc.common_asc import _VEC
 
 
+_BWD_NUM_STAGES = 3
+
+
+def _sinkhorn_bwd_scratch(tb: int, repeat: int) -> tuple[int, int, int]:
+    # Each row is 32B aligned. The last full-width vld needs a guard in each buffer.
+    stride = max(tb, 8)
+    padding = _VEC - stride
+    return stride, 2 * repeat * 16 * stride + padding, 2 * repeat * 4 * stride + padding
+
+
+def _sinkhorn_bwd_ub_bytes(tb: int, repeat: int) -> int:
+    _, xs_size, inv_size = _sinkhorn_bwd_scratch(tb, repeat)
+    io_size = 3 * tb * 16 * _BWD_NUM_STAGES
+    return (io_size + xs_size + inv_size) * T.float32.bytes
+
+
 def _soa_mask(token_block_size: int):
     return S.pset(32, 'PAT_ALL' if token_block_size == 64 else f'PAT_VL{token_block_size}')
 
@@ -180,17 +196,17 @@ def _softmax_4_soa(v0: T.Ref, v1: T.Ref, v2: T.Ref, v3: T.Ref, one, mask):
 
 
 @T.macro
+def _add_eps_4_soa(v0: T.Ref, v1: T.Ref, v2: T.Ref, v3: T.Ref, eps: float, mask):
+    v0 = S.vadds(v0, T.float32(eps), mask)
+    v1 = S.vadds(v1, T.float32(eps), mask)
+    v2 = S.vadds(v2, T.float32(eps), mask)
+    v3 = S.vadds(v3, T.float32(eps), mask)
+
+
+@T.macro
 def _softmax_eps_4_soa(v0: T.Ref, v1: T.Ref, v2: T.Ref, v3: T.Ref, eps: float, one, mask):
-    rm = S.vmax(S.vmax(v0, v1, mask), S.vmax(v2, v3, mask), mask)
-    v0 = S.vexpdif(v0, rm, mask)
-    v1 = S.vexpdif(v1, rm, mask)
-    v2 = S.vexpdif(v2, rm, mask)
-    v3 = S.vexpdif(v3, rm, mask)
-    inv = S.vdiv(one, S.vadd(S.vadd(v0, v1, mask), S.vadd(v2, v3, mask), mask), mask)
-    v0 = S.vadds(S.vmul(v0, inv, mask), T.float32(eps), mask)
-    v1 = S.vadds(S.vmul(v1, inv, mask), T.float32(eps), mask)
-    v2 = S.vadds(S.vmul(v2, inv, mask), T.float32(eps), mask)
-    v3 = S.vadds(S.vmul(v3, inv, mask), T.float32(eps), mask)
+    _softmax_4_soa(v0, v1, v2, v3, one, mask)
+    _add_eps_4_soa(v0, v1, v2, v3, eps, mask)
 
 
 @T.macro
@@ -219,7 +235,21 @@ def _dot4_vmula_soa(g0, x0, g1, x1, g2, x2, g3, x3, d0: T.Ref, d1: T.Ref, mask):
 
 
 @T.macro
-def _norm_bwd_4_soa(g0: T.Ref, g1: T.Ref, g2: T.Ref, g3: T.Ref, x0, x1, x2, x3, inv, d0: T.Ref, d1: T.Ref, mask):
+def _vld_soa(ub_buf, step_idx: int, slot_idx: int, tb_stride: int):
+    return S.vld(T.access_ptr(ub_buf[step_idx, slot_idx, 0], 'r', extent=tb_stride))
+
+
+@T.macro
+def _norm_bwd_4_soa(g0: T.Ref, g1: T.Ref, g2: T.Ref, g3: T.Ref, xs_ub, inv_ub, step, idx: int, is_col: bool, d0: T.Ref, d1: T.Ref, mask):
+    # Saved coordinates are row-major. Only the iteration step is dynamic.
+    base = idx if is_col else 4 * idx
+    stride = 4 if is_col else 1
+    tb_stride = xs_ub.shape[2]
+    x0 = _vld_soa(xs_ub, step, base, tb_stride)
+    x1 = _vld_soa(xs_ub, step, base + stride, tb_stride)
+    x2 = _vld_soa(xs_ub, step, base + 2 * stride, tb_stride)
+    x3 = _vld_soa(xs_ub, step, base + 3 * stride, tb_stride)
+    inv = _vld_soa(inv_ub, step, idx, tb_stride)
     proj = S.vmul(_dot4_vmula_soa(g0, x0, g1, x1, g2, x2, g3, x3, d0, d1, mask), inv, mask)
     g0 = S.vmul(S.vsub(g0, proj, mask), inv, mask)
     g1 = S.vmul(S.vsub(g1, proj, mask), inv, mask)
@@ -228,17 +258,50 @@ def _norm_bwd_4_soa(g0: T.Ref, g1: T.Ref, g2: T.Ref, g3: T.Ref, x0, x1, x2, x3, 
 
 
 @T.macro
-def _softmax_bwd_4_soa(g0: T.Ref, g1: T.Ref, g2: T.Ref, g3: T.Ref, s0, s1, s2, s3, d0: T.Ref, d1: T.Ref, mask):
+def _columns_bwd_soa(
+    x00: T.Ref,
+    x01: T.Ref,
+    x02: T.Ref,
+    x03: T.Ref,
+    x10: T.Ref,
+    x11: T.Ref,
+    x12: T.Ref,
+    x13: T.Ref,
+    x20: T.Ref,
+    x21: T.Ref,
+    x22: T.Ref,
+    x23: T.Ref,
+    x30: T.Ref,
+    x31: T.Ref,
+    x32: T.Ref,
+    x33: T.Ref,
+    xs_ub,
+    inv_ub,
+    step,
+    d0: T.Ref,
+    d1: T.Ref,
+    mask,
+):
+    _norm_bwd_4_soa(x00, x10, x20, x30, xs_ub, inv_ub, step, 0, True, d0, d1, mask)
+    _norm_bwd_4_soa(x01, x11, x21, x31, xs_ub, inv_ub, step, 1, True, d0, d1, mask)
+    _norm_bwd_4_soa(x02, x12, x22, x32, xs_ub, inv_ub, step, 2, True, d0, d1, mask)
+    _norm_bwd_4_soa(x03, x13, x23, x33, xs_ub, inv_ub, step, 3, True, d0, d1, mask)
+
+
+@T.macro
+def _softmax_bwd_4_soa(g0: T.Ref, g1: T.Ref, g2: T.Ref, g3: T.Ref, xs_ub, row: int, d0: T.Ref, d1: T.Ref, mask):
+    # Step zero holds the softmax before adding eps.
+    base = 4 * row
+    tb_stride = xs_ub.shape[2]
+    s0 = _vld_soa(xs_ub, 0, base, tb_stride)
+    s1 = _vld_soa(xs_ub, 0, base + 1, tb_stride)
+    s2 = _vld_soa(xs_ub, 0, base + 2, tb_stride)
+    s3 = _vld_soa(xs_ub, 0, base + 3, tb_stride)
     proj = _dot4_vmula_soa(g0, s0, g1, s1, g2, s2, g3, s3, d0, d1, mask)
     g0 = S.vmul(S.vsub(g0, proj, mask), s0, mask)
     g1 = S.vmul(S.vsub(g1, proj, mask), s1, mask)
     g2 = S.vmul(S.vsub(g2, proj, mask), s2, mask)
     g3 = S.vmul(S.vsub(g3, proj, mask), s3, mask)
-
-
-@T.macro
-def _vld_soa(ub_buf, step_idx: int, slot_idx: int, tb_stride: int):
-    return S.vld(T.access_ptr(ub_buf[step_idx, slot_idx, 0], 'r', extent=tb_stride))
 
 
 @T.macro
@@ -254,6 +317,7 @@ def sinkhorn_fwd_tile_soa(in_ub, out_ub, repeat: int, eps: float, token_block_si
     Shared between ``mhc_sinkhorn_fwd_asc`` and ``mhc_pre_big_fuse_fwd_asc`` so the
     fused forward path stays bitwise identical to the standalone forward kernel.
     """
+    assert repeat >= 1, 'Sinkhorn repeat must be positive'
     assert token_block_size in (4, 8, 16, 32, 64), f'Unsupported token_block_size: {token_block_size}'
     mask = _soa_mask(token_block_size)
     one = S.vdup(T.float32(1.0), T.float32, mask)
@@ -313,18 +377,23 @@ def mhc_sinkhorn_fwd_asc(
     num_vec_cores: int,
 ):
     """SimdVF forward 4x4 Sinkhorn in register-resident SoA layout."""
+    assert repeat >= 1, 'Sinkhorn repeat must be positive'
     assert token_block_size in (4, 8, 16, 32, 64), f'Unsupported token_block_size: {token_block_size}'
     num_tokens = T.dynamic('num_tokens')
-    hidden_size = T.const('hidden_size')
+    rows, cols = T.const('rows, cols')
+    out_rows, out_cols = T.const('out_rows, out_cols')
 
-    comb_res_mix: T.Tensor[(num_tokens, hidden_size, hidden_size), T.float32]
-    comb_res_mix_out: T.Tensor[(num_tokens, hidden_size, hidden_size), T.float32]
+    comb_res_mix: T.Tensor[(num_tokens, rows, cols), T.float32]
+    comb_res_mix_out: T.Tensor[(num_tokens, out_rows, out_cols), T.float32]
+
+    assert rows == 4 and cols == 4, 'Ascend Sinkhorn only supports 4x4 matrices'
+    assert out_rows == 4 and out_cols == 4, 'Ascend Sinkhorn only supports 4x4 matrices'
 
     num_stages = 4
 
     with T.Kernel(num_vec_cores) as core_id:
-        comb_in_ub = T.alloc_shared((token_block_size, hidden_size, hidden_size), T.float32)
-        comb_out_ub = T.alloc_shared((token_block_size, hidden_size, hidden_size), T.float32)
+        comb_in_ub = T.alloc_shared((token_block_size, 4, 4), T.float32)
+        comb_out_ub = T.alloc_shared((token_block_size, 4, 4), T.float32)
         T.annotate_buffer_versions({comb_in_ub: num_stages, comb_out_ub: num_stages})
 
         for pid_x in T.Persistent(
@@ -354,40 +423,38 @@ def mhc_sinkhorn_bwd_asc(
 ):
     """SimdVF backward 4x4 Sinkhorn in register-resident SoA layout.
 
-    Up to 64 tokens per block are transposed from AoS UB into 16 scalar
-    ``S.alloc_var`` vector registers (``x00..x33``, reused for running gradients
-    in Phase 2 so Bisheng allocates zero stack-spilled vector arrays).
-    Intermediate iterates ``xs_ub`` and reciprocal normalizers ``inv_sums_ub``
-    are saved in compact 32B-aligned SoA layout ``(2 * repeat, 16/4, tb_stride)``
-    with a single trailing ``_VEC`` tail guard for the last 256B ``vld``, so UB
-    footprint scales linearly with ``token_block_size`` instead of fixed 64-lane
-    rows while Phase 2 executes zero ``vdiv`` ops and fused ``vmula`` dot products.
+    Reuse the 16 coordinate registers for gradients after saving the forward
+    iterates and reciprocal normalizers in compact, single-version UB buffers.
     """
+    assert repeat >= 1, 'Sinkhorn repeat must be positive'
     assert token_block_size in (4, 8, 16, 32, 64), f'Unsupported token_block_size: {token_block_size}'
     num_tokens = T.dynamic('num_tokens')
-    hidden_size = T.const('hidden_size')
+    grad_rows, grad_cols = T.const('grad_rows, grad_cols')
+    rows, cols = T.const('rows, cols')
+    out_rows, out_cols = T.const('out_rows, out_cols')
 
-    grad_output: T.Tensor[(num_tokens, hidden_size, hidden_size), T.float32]
-    x: T.Tensor[(num_tokens, hidden_size, hidden_size), T.float32]
-    grad_input: T.Tensor[(num_tokens, hidden_size, hidden_size), T.float32]
+    grad_output: T.Tensor[(num_tokens, grad_rows, grad_cols), T.float32]
+    x: T.Tensor[(num_tokens, rows, cols), T.float32]
+    grad_input: T.Tensor[(num_tokens, out_rows, out_cols), T.float32]
 
-    num_stages = 3
-    tb_stride = max(token_block_size, 8)
-    tail_pad = _VEC - tb_stride
-    io_ub_bytes = 3 * token_block_size * 16 * T.float32.bytes * num_stages
-    scratch_ub_bytes = ((repeat * 2) * (16 + 4) * tb_stride + 2 * tail_pad) * T.float32.bytes
+    assert grad_rows == 4 and grad_cols == 4, 'Ascend Sinkhorn only supports 4x4 matrices'
+    assert rows == 4 and cols == 4, 'Ascend Sinkhorn only supports 4x4 matrices'
+    assert out_rows == 4 and out_cols == 4, 'Ascend Sinkhorn only supports 4x4 matrices'
+
+    num_stages = _BWD_NUM_STAGES
+    tb_stride, xs_size, inv_size = _sinkhorn_bwd_scratch(token_block_size, repeat)
+    ub_bytes = _sinkhorn_bwd_ub_bytes(token_block_size, repeat)
     ub_budget = get_max_ub_per_vector_core(use_simt=False)
-    assert io_ub_bytes + scratch_ub_bytes <= ub_budget, (
-        f'mhc_sinkhorn_bwd_asc UB usage ({io_ub_bytes + scratch_ub_bytes} B) exceeds AIV UB budget '
-        f'({ub_budget} B) for repeat={repeat}, token_block_size={token_block_size}'
+    assert ub_bytes <= ub_budget, (
+        f'mhc_sinkhorn_bwd_asc UB usage ({ub_bytes} B) exceeds AIV UB budget ({ub_budget} B) for repeat={repeat}, token_block_size={token_block_size}'
     )
 
     with T.Kernel(num_vec_cores) as core_id:
-        grad_ub = T.alloc_shared((token_block_size, hidden_size, hidden_size), T.float32)
-        x_ub = T.alloc_shared((token_block_size, hidden_size, hidden_size), T.float32)
-        out_ub = T.alloc_shared((token_block_size, hidden_size, hidden_size), T.float32)
-        xs_raw_ub = T.alloc_shared((repeat * 2 * 16 * tb_stride + tail_pad,), T.float32)
-        inv_raw_ub = T.alloc_shared((repeat * 2 * 4 * tb_stride + tail_pad,), T.float32)
+        grad_ub = T.alloc_shared((token_block_size, 4, 4), T.float32)
+        x_ub = T.alloc_shared((token_block_size, 4, 4), T.float32)
+        out_ub = T.alloc_shared((token_block_size, 4, 4), T.float32)
+        xs_raw_ub = T.alloc_shared((xs_size,), T.float32)
+        inv_raw_ub = T.alloc_shared((inv_size,), T.float32)
         T.annotate_buffer_versions(
             {
                 grad_ub: num_stages,
@@ -438,22 +505,10 @@ def mhc_sinkhorn_bwd_asc(
                 _softmax_4_soa(x30, x31, x32, x33, one, mask)
                 _save_16_soa(xs_ub, 0, mask, tb_stride, x00, x01, x02, x03, x10, x11, x12, x13, x20, x21, x22, x23, x30, x31, x32, x33)
 
-                x00 = S.vadds(x00, T.float32(eps), mask)
-                x01 = S.vadds(x01, T.float32(eps), mask)
-                x02 = S.vadds(x02, T.float32(eps), mask)
-                x03 = S.vadds(x03, T.float32(eps), mask)
-                x10 = S.vadds(x10, T.float32(eps), mask)
-                x11 = S.vadds(x11, T.float32(eps), mask)
-                x12 = S.vadds(x12, T.float32(eps), mask)
-                x13 = S.vadds(x13, T.float32(eps), mask)
-                x20 = S.vadds(x20, T.float32(eps), mask)
-                x21 = S.vadds(x21, T.float32(eps), mask)
-                x22 = S.vadds(x22, T.float32(eps), mask)
-                x23 = S.vadds(x23, T.float32(eps), mask)
-                x30 = S.vadds(x30, T.float32(eps), mask)
-                x31 = S.vadds(x31, T.float32(eps), mask)
-                x32 = S.vadds(x32, T.float32(eps), mask)
-                x33 = S.vadds(x33, T.float32(eps), mask)
+                _add_eps_4_soa(x00, x01, x02, x03, eps, mask)
+                _add_eps_4_soa(x10, x11, x12, x13, eps, mask)
+                _add_eps_4_soa(x20, x21, x22, x23, eps, mask)
+                _add_eps_4_soa(x30, x31, x32, x33, eps, mask)
                 _save_16_soa(xs_ub, 1, mask, tb_stride, x00, x01, x02, x03, x10, x11, x12, x13, x20, x21, x22, x23, x30, x31, x32, x33)
 
                 ic0 = _norm_4_with_inv_soa(x00, x10, x20, x30, eps, one, mask)
@@ -492,230 +547,20 @@ def mhc_sinkhorn_bwd_asc(
 
                 for pair in range(repeat - 1):
                     s_c = 2 * repeat - 1 - 2 * pair
-                    _norm_bwd_4_soa(
-                        x00,
-                        x10,
-                        x20,
-                        x30,
-                        _vld_soa(xs_ub, s_c, 0, tb_stride),
-                        _vld_soa(xs_ub, s_c, 4, tb_stride),
-                        _vld_soa(xs_ub, s_c, 8, tb_stride),
-                        _vld_soa(xs_ub, s_c, 12, tb_stride),
-                        _vld_soa(inv_sums_ub, s_c, 0, tb_stride),
-                        d0,
-                        d1,
-                        mask,
+                    _columns_bwd_soa(
+                        x00, x01, x02, x03, x10, x11, x12, x13, x20, x21, x22, x23, x30, x31, x32, x33, xs_ub, inv_sums_ub, s_c, d0, d1, mask
                     )
-                    _norm_bwd_4_soa(
-                        x01,
-                        x11,
-                        x21,
-                        x31,
-                        _vld_soa(xs_ub, s_c, 1, tb_stride),
-                        _vld_soa(xs_ub, s_c, 5, tb_stride),
-                        _vld_soa(xs_ub, s_c, 9, tb_stride),
-                        _vld_soa(xs_ub, s_c, 13, tb_stride),
-                        _vld_soa(inv_sums_ub, s_c, 1, tb_stride),
-                        d0,
-                        d1,
-                        mask,
-                    )
-                    _norm_bwd_4_soa(
-                        x02,
-                        x12,
-                        x22,
-                        x32,
-                        _vld_soa(xs_ub, s_c, 2, tb_stride),
-                        _vld_soa(xs_ub, s_c, 6, tb_stride),
-                        _vld_soa(xs_ub, s_c, 10, tb_stride),
-                        _vld_soa(xs_ub, s_c, 14, tb_stride),
-                        _vld_soa(inv_sums_ub, s_c, 2, tb_stride),
-                        d0,
-                        d1,
-                        mask,
-                    )
-                    _norm_bwd_4_soa(
-                        x03,
-                        x13,
-                        x23,
-                        x33,
-                        _vld_soa(xs_ub, s_c, 3, tb_stride),
-                        _vld_soa(xs_ub, s_c, 7, tb_stride),
-                        _vld_soa(xs_ub, s_c, 11, tb_stride),
-                        _vld_soa(xs_ub, s_c, 15, tb_stride),
-                        _vld_soa(inv_sums_ub, s_c, 3, tb_stride),
-                        d0,
-                        d1,
-                        mask,
-                    )
-
                     s_r = s_c - 1
-                    _norm_bwd_4_soa(
-                        x00,
-                        x01,
-                        x02,
-                        x03,
-                        _vld_soa(xs_ub, s_r, 0, tb_stride),
-                        _vld_soa(xs_ub, s_r, 1, tb_stride),
-                        _vld_soa(xs_ub, s_r, 2, tb_stride),
-                        _vld_soa(xs_ub, s_r, 3, tb_stride),
-                        _vld_soa(inv_sums_ub, s_r, 0, tb_stride),
-                        d0,
-                        d1,
-                        mask,
-                    )
-                    _norm_bwd_4_soa(
-                        x10,
-                        x11,
-                        x12,
-                        x13,
-                        _vld_soa(xs_ub, s_r, 4, tb_stride),
-                        _vld_soa(xs_ub, s_r, 5, tb_stride),
-                        _vld_soa(xs_ub, s_r, 6, tb_stride),
-                        _vld_soa(xs_ub, s_r, 7, tb_stride),
-                        _vld_soa(inv_sums_ub, s_r, 1, tb_stride),
-                        d0,
-                        d1,
-                        mask,
-                    )
-                    _norm_bwd_4_soa(
-                        x20,
-                        x21,
-                        x22,
-                        x23,
-                        _vld_soa(xs_ub, s_r, 8, tb_stride),
-                        _vld_soa(xs_ub, s_r, 9, tb_stride),
-                        _vld_soa(xs_ub, s_r, 10, tb_stride),
-                        _vld_soa(xs_ub, s_r, 11, tb_stride),
-                        _vld_soa(inv_sums_ub, s_r, 2, tb_stride),
-                        d0,
-                        d1,
-                        mask,
-                    )
-                    _norm_bwd_4_soa(
-                        x30,
-                        x31,
-                        x32,
-                        x33,
-                        _vld_soa(xs_ub, s_r, 12, tb_stride),
-                        _vld_soa(xs_ub, s_r, 13, tb_stride),
-                        _vld_soa(xs_ub, s_r, 14, tb_stride),
-                        _vld_soa(xs_ub, s_r, 15, tb_stride),
-                        _vld_soa(inv_sums_ub, s_r, 3, tb_stride),
-                        d0,
-                        d1,
-                        mask,
-                    )
+                    _norm_bwd_4_soa(x00, x01, x02, x03, xs_ub, inv_sums_ub, s_r, 0, False, d0, d1, mask)
+                    _norm_bwd_4_soa(x10, x11, x12, x13, xs_ub, inv_sums_ub, s_r, 1, False, d0, d1, mask)
+                    _norm_bwd_4_soa(x20, x21, x22, x23, xs_ub, inv_sums_ub, s_r, 2, False, d0, d1, mask)
+                    _norm_bwd_4_soa(x30, x31, x32, x33, xs_ub, inv_sums_ub, s_r, 3, False, d0, d1, mask)
 
-                _norm_bwd_4_soa(
-                    x00,
-                    x10,
-                    x20,
-                    x30,
-                    _vld_soa(xs_ub, 1, 0, tb_stride),
-                    _vld_soa(xs_ub, 1, 4, tb_stride),
-                    _vld_soa(xs_ub, 1, 8, tb_stride),
-                    _vld_soa(xs_ub, 1, 12, tb_stride),
-                    _vld_soa(inv_sums_ub, 1, 0, tb_stride),
-                    d0,
-                    d1,
-                    mask,
-                )
-                _norm_bwd_4_soa(
-                    x01,
-                    x11,
-                    x21,
-                    x31,
-                    _vld_soa(xs_ub, 1, 1, tb_stride),
-                    _vld_soa(xs_ub, 1, 5, tb_stride),
-                    _vld_soa(xs_ub, 1, 9, tb_stride),
-                    _vld_soa(xs_ub, 1, 13, tb_stride),
-                    _vld_soa(inv_sums_ub, 1, 1, tb_stride),
-                    d0,
-                    d1,
-                    mask,
-                )
-                _norm_bwd_4_soa(
-                    x02,
-                    x12,
-                    x22,
-                    x32,
-                    _vld_soa(xs_ub, 1, 2, tb_stride),
-                    _vld_soa(xs_ub, 1, 6, tb_stride),
-                    _vld_soa(xs_ub, 1, 10, tb_stride),
-                    _vld_soa(xs_ub, 1, 14, tb_stride),
-                    _vld_soa(inv_sums_ub, 1, 2, tb_stride),
-                    d0,
-                    d1,
-                    mask,
-                )
-                _norm_bwd_4_soa(
-                    x03,
-                    x13,
-                    x23,
-                    x33,
-                    _vld_soa(xs_ub, 1, 3, tb_stride),
-                    _vld_soa(xs_ub, 1, 7, tb_stride),
-                    _vld_soa(xs_ub, 1, 11, tb_stride),
-                    _vld_soa(xs_ub, 1, 15, tb_stride),
-                    _vld_soa(inv_sums_ub, 1, 3, tb_stride),
-                    d0,
-                    d1,
-                    mask,
-                )
-
-                _softmax_bwd_4_soa(
-                    x00,
-                    x01,
-                    x02,
-                    x03,
-                    _vld_soa(xs_ub, 0, 0, tb_stride),
-                    _vld_soa(xs_ub, 0, 1, tb_stride),
-                    _vld_soa(xs_ub, 0, 2, tb_stride),
-                    _vld_soa(xs_ub, 0, 3, tb_stride),
-                    d0,
-                    d1,
-                    mask,
-                )
-                _softmax_bwd_4_soa(
-                    x10,
-                    x11,
-                    x12,
-                    x13,
-                    _vld_soa(xs_ub, 0, 4, tb_stride),
-                    _vld_soa(xs_ub, 0, 5, tb_stride),
-                    _vld_soa(xs_ub, 0, 6, tb_stride),
-                    _vld_soa(xs_ub, 0, 7, tb_stride),
-                    d0,
-                    d1,
-                    mask,
-                )
-                _softmax_bwd_4_soa(
-                    x20,
-                    x21,
-                    x22,
-                    x23,
-                    _vld_soa(xs_ub, 0, 8, tb_stride),
-                    _vld_soa(xs_ub, 0, 9, tb_stride),
-                    _vld_soa(xs_ub, 0, 10, tb_stride),
-                    _vld_soa(xs_ub, 0, 11, tb_stride),
-                    d0,
-                    d1,
-                    mask,
-                )
-                _softmax_bwd_4_soa(
-                    x30,
-                    x31,
-                    x32,
-                    x33,
-                    _vld_soa(xs_ub, 0, 12, tb_stride),
-                    _vld_soa(xs_ub, 0, 13, tb_stride),
-                    _vld_soa(xs_ub, 0, 14, tb_stride),
-                    _vld_soa(xs_ub, 0, 15, tb_stride),
-                    d0,
-                    d1,
-                    mask,
-                )
+                _columns_bwd_soa(x00, x01, x02, x03, x10, x11, x12, x13, x20, x21, x22, x23, x30, x31, x32, x33, xs_ub, inv_sums_ub, 1, d0, d1, mask)
+                _softmax_bwd_4_soa(x00, x01, x02, x03, xs_ub, 0, d0, d1, mask)
+                _softmax_bwd_4_soa(x10, x11, x12, x13, xs_ub, 1, d0, d1, mask)
+                _softmax_bwd_4_soa(x20, x21, x22, x23, xs_ub, 2, d0, d1, mask)
+                _softmax_bwd_4_soa(x30, x31, x32, x33, xs_ub, 3, d0, d1, mask)
 
                 _store_soa_to_aos16(out_ub, token_block_size, x00, x01, x02, x03, x10, x11, x12, x13, x20, x21, x22, x23, x30, x31, x32, x33)
 

@@ -182,7 +182,7 @@ def big_fuse_reference(
     )
 
 
-@pytest.mark.parametrize('n1', [512, 1024, 2048, 8192, 509, 1021])
+@pytest.mark.parametrize('n1', [16, 512, 1024, 2048, 8192, 509, 1021])
 @pytest.mark.parametrize('hidden_size', generate_hidden_sizes(max(get_test_level(), 1), ['main']))
 @pytest.mark.parametrize('mhc_mult', [4])
 @pytest.mark.parametrize('dtype', [torch.bfloat16, torch.float32])

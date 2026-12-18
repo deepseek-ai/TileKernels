@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from tile_kernels.config import get_device
+from tile_kernels.config import get_device, get_num_vec_cores, is_ascend
 from tile_kernels.mhc.sinkhorn_kernel import mhc_sinkhorn_bwd, mhc_sinkhorn_fwd
 from tile_kernels.rand import randn
 from tile_kernels.testing.numeric import count_bytes
@@ -100,6 +100,47 @@ def test_sinkhorn_large_same_sign_logits(offset: float, eps: float) -> None:
     assert torch.isfinite(grad_tl).all()
     torch.testing.assert_close(out_tl, out_ref, rtol=1e-5, atol=1e-6)
     torch.testing.assert_close(grad_tl, comb_res_mix_ref.grad, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.skipif(not is_ascend(), reason='Ascend Sinkhorn tile layout')
+@pytest.mark.parametrize(
+    'shape,repeat,error', [((2, 2), 20, '4x4'), ((4, 2), 20, '4x4'), ((8, 8), 20, '4x4'), ((4, 4), 0, 'repeat must be positive')]
+)
+def test_asc_sinkhorn_invalid_inputs(shape: tuple[int, int], repeat: int, error: str) -> None:
+    from tile_kernels.mhc.sinkhorn_asc import mhc_sinkhorn_bwd_asc, mhc_sinkhorn_fwd_asc
+
+    # Check the JIT entry points without ever launching an unsupported tile.
+    x = torch.empty((1, *shape), dtype=torch.float32, device=get_device())
+    out = torch.empty((1, 4, 4), dtype=torch.float32, device=get_device())
+    with pytest.raises(AssertionError, match=error):
+        mhc_sinkhorn_fwd_asc.get_tir(x, out, repeat, 1e-6, 16, get_num_vec_cores())
+    with pytest.raises(AssertionError, match=error):
+        mhc_sinkhorn_bwd_asc.get_tir(out, x, out, repeat, 1e-6, 64, get_num_vec_cores())
+
+
+@pytest.mark.skipif(not is_ascend(), reason='Ascend Sinkhorn UB budget')
+def test_asc_sinkhorn_bwd_tiling() -> None:
+    from tile_kernels.mhc.sinkhorn_kernel import _asc_sinkhorn_bwd_token_block_size
+
+    # Both ends of each range for the 248 KiB vector-only UB budget.
+    for first, last, tb in [(1, 21, 64), (22, 45, 32), (46, 95, 16), (96, 194, 8), (195, 196, 4)]:
+        assert _asc_sinkhorn_bwd_token_block_size(first) == tb
+        assert _asc_sinkhorn_bwd_token_block_size(last) == tb
+    with pytest.raises(ValueError, match='exceeds AIV UB budget'):
+        _asc_sinkhorn_bwd_token_block_size(197)
+
+
+@pytest.mark.skipif(not is_ascend(), reason='Ascend Sinkhorn compact scratch')
+@pytest.mark.parametrize('num_tokens,repeat', [(17, 1), (225, 20), (65, 22), (33, 46), (17, 96), (9, 195)])
+def test_asc_sinkhorn_tail(num_tokens: int, repeat: int) -> None:
+    data = generate_sinkhorn_test_data(1, num_tokens, 4)
+    x, grad, eps = data['comb_res_mix'], data['out_grad'], data['eps']
+    x_ref = x.clone().requires_grad_()
+    out_ref = sinkhorn_normalize_ref(x_ref, repeat, eps)
+    (grad_ref,) = torch.autograd.grad(out_ref, x_ref, grad)
+
+    torch.testing.assert_close(_run_sinkhorn_fwd(x, repeat, eps), out_ref)
+    torch.testing.assert_close(_run_sinkhorn_bwd(grad, x, repeat, eps), grad_ref)
 
 
 _SINKHORN_BENCH_CASES = [
