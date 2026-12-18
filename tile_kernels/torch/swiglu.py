@@ -223,8 +223,8 @@ def swiglu_backward(
         # grad_out_ws = grad_out * w * s
         grad_out_ws = grad_out_fp32 * w_expanded.unsqueeze(1) * sigmoid_x
     else:
-        # No weight scaling: grad_out_ws = grad_out * s
-        grad_out_ws = grad_out_fp32 * sigmoid_x
+        # No weight scaling: grad_out_ws = grad_out * s, zero on padding rows
+        grad_out_ws = torch.where(pos_mask.unsqueeze(1), grad_out_fp32 * sigmoid_x, torch.zeros_like(grad_out_fp32))
 
     # x_grad = grad_out_ws * y * (1 + x * (1 - s)) if not clamped
     x_grad = grad_out_ws * y_part * elementwise_fma(x_part, 1.0 - sigmoid_x, 1.0)
