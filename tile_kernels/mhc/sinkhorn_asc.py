@@ -2,26 +2,369 @@ import tilelang
 from tilelang.ascend import language as T
 from tilelang.ascend.language import simd as S
 
-
-def _row_reduce(mat, mask_lo, mask_hi, bcast_idx2):
-    """Row reduce: vcgadd ×2 + vselr ×2 + vsel → broadcast row sum."""
-    return S.vsel(S.vselr(S.vcgadd(mat, mask_lo), bcast_idx2), S.vselr(S.vcgadd(mat, mask_hi), bcast_idx2), mask_lo)
+from tile_kernels.config import get_max_ub_per_vector_core
+from tile_kernels.mhc.common_asc import _VEC
 
 
-def _row_max(mat, mask_lo, mask_hi, bcast_idx2):
-    """Row max: vcgmax ×2 + vselr ×2 + vsel → broadcast row max."""
-    return S.vsel(S.vselr(S.vcgmax(mat, mask_lo), bcast_idx2), S.vselr(S.vcgmax(mat, mask_hi), bcast_idx2), mask_lo)
+_BWD_NUM_STAGES = 3
 
 
-def _col_reduce(mat, mask_lo, mask_hi, bcast_idx2, t_idx):
-    """Col reduce: transpose, vcgadd ×2 + vselr ×2 + vsel → (transposed, broadcast col sum).
+def _sinkhorn_bwd_scratch(tb: int, repeat: int) -> tuple[int, int, int]:
+    # Each row is 32B aligned. The last full-width vld needs a guard in each buffer.
+    stride = max(tb, 8)
+    padding = _VEC - stride
+    return stride, 2 * repeat * 16 * stride + padding, 2 * repeat * 4 * stride + padding
 
-    NOTE: The returned broadcast col sum is in TRANSPOSED layout (each lane
-    gets its transposed-row sum = original-col sum). To use with original-layout
-    data, transpose the broadcast result back via S.vselr(csum_b, t_idx).
+
+def _sinkhorn_bwd_ub_bytes(tb: int, repeat: int) -> int:
+    _, xs_size, inv_size = _sinkhorn_bwd_scratch(tb, repeat)
+    io_size = 3 * tb * 16 * _BWD_NUM_STAGES
+    return (io_size + xs_size + inv_size) * T.float32.bytes
+
+
+def _soa_mask(token_block_size: int):
+    return S.pset(32, 'PAT_ALL' if token_block_size == 64 else f'PAT_VL{token_block_size}')
+
+
+@T.macro
+def _load_aos16_to_soa(ub_buf, token_block_size: int):
+    """Load ``(token_block_size, ...)`` 16-fp32-per-token AoS UB data into 16 SoA VRs.
+
+    Uses ``vld``/``vld2(..., dist='DINTLV_B32')`` followed by a pruned 3-stage
+    ``vdintlv`` butterfly so each returned vector register holds one matrix
+    coordinate ``(r, c)`` across up to 64 tokens in contiguous lanes ``[0, tb)``.
     """
-    tr = S.vselr(mat, t_idx)
-    return tr, S.vsel(S.vselr(S.vcgadd(tr, mask_lo), bcast_idx2), S.vselr(S.vcgadd(tr, mask_hi), bcast_idx2), mask_lo)
+    flat_ub = T.Tensor((token_block_size * 16,), T.float32, data=ub_buf.data, scope='shared.dyn')
+    if token_block_size <= 16:
+        if token_block_size == 4:
+            a0 = S.vld(flat_ub[0])
+            e0, o0 = S.vdintlv(a0, a0)
+            s00, s10 = S.vdintlv(e0, e0)
+            s01, s11 = S.vdintlv(o0, o0)
+        elif token_block_size == 8:
+            e0, o0 = S.vld2(flat_ub[0], dist='DINTLV_B32')
+            s00, s10 = S.vdintlv(e0, e0)
+            s01, s11 = S.vdintlv(o0, o0)
+        else:
+            e0, o0 = S.vld2(flat_ub[0], dist='DINTLV_B32')
+            e1, o1 = S.vld2(flat_ub[128], dist='DINTLV_B32')
+            s00, s10 = S.vdintlv(e0, e1)
+            s01, s11 = S.vdintlv(o0, o1)
+        q0_0, q4_0 = S.vdintlv(s00, s00)
+        q2_0, q6_0 = S.vdintlv(s10, s10)
+        q1_0, q5_0 = S.vdintlv(s01, s01)
+        q3_0, q7_0 = S.vdintlv(s11, s11)
+        q0_1, q4_1, q2_1, q6_1, q1_1, q5_1, q3_1, q7_1 = q0_0, q4_0, q2_0, q6_0, q1_0, q5_0, q3_0, q7_0
+    elif token_block_size == 32:
+        e0, o0 = S.vld2(flat_ub[0], dist='DINTLV_B32')
+        e1, o1 = S.vld2(flat_ub[128], dist='DINTLV_B32')
+        e2, o2 = S.vld2(flat_ub[256], dist='DINTLV_B32')
+        e3, o3 = S.vld2(flat_ub[384], dist='DINTLV_B32')
+        s00_0, s10_0 = S.vdintlv(e0, e1)
+        s00_1, s10_1 = S.vdintlv(e2, e3)
+        s01_0, s11_0 = S.vdintlv(o0, o1)
+        s01_1, s11_1 = S.vdintlv(o2, o3)
+        q0_0, q4_0 = S.vdintlv(s00_0, s00_1)
+        q2_0, q6_0 = S.vdintlv(s10_0, s10_1)
+        q1_0, q5_0 = S.vdintlv(s01_0, s01_1)
+        q3_0, q7_0 = S.vdintlv(s11_0, s11_1)
+        q0_1, q4_1, q2_1, q6_1, q1_1, q5_1, q3_1, q7_1 = q0_0, q4_0, q2_0, q6_0, q1_0, q5_0, q3_0, q7_0
+    else:
+        e0, o0 = S.vld2(flat_ub[0], dist='DINTLV_B32')
+        e1, o1 = S.vld2(flat_ub[128], dist='DINTLV_B32')
+        e2, o2 = S.vld2(flat_ub[256], dist='DINTLV_B32')
+        e3, o3 = S.vld2(flat_ub[384], dist='DINTLV_B32')
+        e4, o4 = S.vld2(flat_ub[512], dist='DINTLV_B32')
+        e5, o5 = S.vld2(flat_ub[640], dist='DINTLV_B32')
+        e6, o6 = S.vld2(flat_ub[768], dist='DINTLV_B32')
+        e7, o7 = S.vld2(flat_ub[896], dist='DINTLV_B32')
+        s00_0, s10_0 = S.vdintlv(e0, e1)
+        s00_1, s10_1 = S.vdintlv(e2, e3)
+        s00_2, s10_2 = S.vdintlv(e4, e5)
+        s00_3, s10_3 = S.vdintlv(e6, e7)
+        s01_0, s11_0 = S.vdintlv(o0, o1)
+        s01_1, s11_1 = S.vdintlv(o2, o3)
+        s01_2, s11_2 = S.vdintlv(o4, o5)
+        s01_3, s11_3 = S.vdintlv(o6, o7)
+        q0_0, q4_0 = S.vdintlv(s00_0, s00_1)
+        q0_1, q4_1 = S.vdintlv(s00_2, s00_3)
+        q2_0, q6_0 = S.vdintlv(s10_0, s10_1)
+        q2_1, q6_1 = S.vdintlv(s10_2, s10_3)
+        q1_0, q5_0 = S.vdintlv(s01_0, s01_1)
+        q1_1, q5_1 = S.vdintlv(s01_2, s01_3)
+        q3_0, q7_0 = S.vdintlv(s11_0, s11_1)
+        q3_1, q7_1 = S.vdintlv(s11_2, s11_3)
+
+    c00, c20 = S.vdintlv(q0_0, q0_1)
+    c10, c30 = S.vdintlv(q4_0, q4_1)
+    c02, c22 = S.vdintlv(q2_0, q2_1)
+    c12, c32 = S.vdintlv(q6_0, q6_1)
+    c01, c21 = S.vdintlv(q1_0, q1_1)
+    c11, c31 = S.vdintlv(q5_0, q5_1)
+    c03, c23 = S.vdintlv(q3_0, q3_1)
+    c13, c33 = S.vdintlv(q7_0, q7_1)
+    return c00, c01, c02, c03, c10, c11, c12, c13, c20, c21, c22, c23, c30, c31, c32, c33
+
+
+@T.macro
+def _store_soa_to_aos16(
+    ub_buf,
+    token_block_size: int,
+    x00,
+    x01,
+    x02,
+    x03,
+    x10,
+    x11,
+    x12,
+    x13,
+    x20,
+    x21,
+    x22,
+    x23,
+    x30,
+    x31,
+    x32,
+    x33,
+):
+    """Store 16 SoA vector registers back into ``(token_block_size, ...)`` AoS UB data."""
+    flat_ub = T.Tensor((token_block_size * 16,), T.float32, data=ub_buf.data, scope='shared.dyn')
+    q0_0, q0_1 = S.vintlv(x00, x20)
+    q4_0, q4_1 = S.vintlv(x10, x30)
+    q2_0, q2_1 = S.vintlv(x02, x22)
+    q6_0, q6_1 = S.vintlv(x12, x32)
+    q1_0, q1_1 = S.vintlv(x01, x21)
+    q5_0, q5_1 = S.vintlv(x11, x31)
+    q3_0, q3_1 = S.vintlv(x03, x23)
+    q7_0, q7_1 = S.vintlv(x13, x33)
+
+    s00_0, s00_1 = S.vintlv(q0_0, q4_0)
+    s10_0, s10_1 = S.vintlv(q2_0, q6_0)
+    s01_0, s01_1 = S.vintlv(q1_0, q5_0)
+    s11_0, s11_1 = S.vintlv(q3_0, q7_0)
+    e0, e1 = S.vintlv(s00_0, s10_0)
+    o0, o1 = S.vintlv(s01_0, s11_0)
+
+    if token_block_size == 4:
+        out0, _ = S.vintlv(e0, o0)
+        S.vsts(flat_ub[0], out0)
+    elif token_block_size == 8:
+        S.vst2(flat_ub[0], e0, o0)
+    elif token_block_size == 16:
+        S.vst2(flat_ub[0], e0, o0)
+        S.vst2(flat_ub[128], e1, o1)
+    elif token_block_size == 32:
+        e2, e3 = S.vintlv(s00_1, s10_1)
+        o2, o3 = S.vintlv(s01_1, s11_1)
+        S.vst2(flat_ub[0], e0, o0)
+        S.vst2(flat_ub[128], e1, o1)
+        S.vst2(flat_ub[256], e2, o2)
+        S.vst2(flat_ub[384], e3, o3)
+    else:
+        s00_2, s00_3 = S.vintlv(q0_1, q4_1)
+        s10_2, s10_3 = S.vintlv(q2_1, q6_1)
+        s01_2, s01_3 = S.vintlv(q1_1, q5_1)
+        s11_2, s11_3 = S.vintlv(q3_1, q7_1)
+        e2, e3 = S.vintlv(s00_1, s10_1)
+        o2, o3 = S.vintlv(s01_1, s11_1)
+        e4, e5 = S.vintlv(s00_2, s10_2)
+        o4, o5 = S.vintlv(s01_2, s11_2)
+        e6, e7 = S.vintlv(s00_3, s10_3)
+        o6, o7 = S.vintlv(s01_3, s11_3)
+        S.vst2(flat_ub[0], e0, o0)
+        S.vst2(flat_ub[128], e1, o1)
+        S.vst2(flat_ub[256], e2, o2)
+        S.vst2(flat_ub[384], e3, o3)
+        S.vst2(flat_ub[512], e4, o4)
+        S.vst2(flat_ub[640], e5, o5)
+        S.vst2(flat_ub[768], e6, o6)
+        S.vst2(flat_ub[896], e7, o7)
+
+
+@T.macro
+def _softmax_4_soa(v0: T.Ref, v1: T.Ref, v2: T.Ref, v3: T.Ref, one, mask):
+    rm = S.vmax(S.vmax(v0, v1, mask), S.vmax(v2, v3, mask), mask)
+    v0 = S.vexpdif(v0, rm, mask)
+    v1 = S.vexpdif(v1, rm, mask)
+    v2 = S.vexpdif(v2, rm, mask)
+    v3 = S.vexpdif(v3, rm, mask)
+    inv = S.vdiv(one, S.vadd(S.vadd(v0, v1, mask), S.vadd(v2, v3, mask), mask), mask)
+    v0 = S.vmul(v0, inv, mask)
+    v1 = S.vmul(v1, inv, mask)
+    v2 = S.vmul(v2, inv, mask)
+    v3 = S.vmul(v3, inv, mask)
+
+
+@T.macro
+def _add_eps_4_soa(v0: T.Ref, v1: T.Ref, v2: T.Ref, v3: T.Ref, eps: float, mask):
+    v0 = S.vadds(v0, T.float32(eps), mask)
+    v1 = S.vadds(v1, T.float32(eps), mask)
+    v2 = S.vadds(v2, T.float32(eps), mask)
+    v3 = S.vadds(v3, T.float32(eps), mask)
+
+
+@T.macro
+def _softmax_eps_4_soa(v0: T.Ref, v1: T.Ref, v2: T.Ref, v3: T.Ref, eps: float, one, mask):
+    _softmax_4_soa(v0, v1, v2, v3, one, mask)
+    _add_eps_4_soa(v0, v1, v2, v3, eps, mask)
+
+
+@T.macro
+def _norm_4_with_inv_soa(v0: T.Ref, v1: T.Ref, v2: T.Ref, v3: T.Ref, eps: float, one, mask):
+    denom = S.vadds(S.vadd(S.vadd(v0, v1, mask), S.vadd(v2, v3, mask), mask), T.float32(eps), mask)
+    inv = S.vdiv(one, denom, mask)
+    v0 = S.vmul(v0, inv, mask)
+    v1 = S.vmul(v1, inv, mask)
+    v2 = S.vmul(v2, inv, mask)
+    v3 = S.vmul(v3, inv, mask)
+    return inv
+
+
+@T.macro
+def _norm_4_soa(v0: T.Ref, v1: T.Ref, v2: T.Ref, v3: T.Ref, eps: float, one, mask):
+    _norm_4_with_inv_soa(v0, v1, v2, v3, eps, one, mask)
+
+
+@T.macro
+def _dot4_vmula_soa(g0, x0, g1, x1, g2, x2, g3, x3, d0: T.Ref, d1: T.Ref, mask):
+    d0 = S.vmul(g0, x0, mask)
+    S.vmula(d0, g1, x1, mask)
+    d1 = S.vmul(g2, x2, mask)
+    S.vmula(d1, g3, x3, mask)
+    return S.vadd(d0, d1, mask)
+
+
+@T.macro
+def _vld_soa(ub_buf, step_idx: int, slot_idx: int, tb_stride: int):
+    return S.vld(T.access_ptr(ub_buf[step_idx, slot_idx, 0], 'r', extent=tb_stride))
+
+
+@T.macro
+def _norm_bwd_4_soa(g0: T.Ref, g1: T.Ref, g2: T.Ref, g3: T.Ref, xs_ub, inv_ub, step, idx: int, is_col: bool, d0: T.Ref, d1: T.Ref, mask):
+    # Saved coordinates are row-major. Only the iteration step is dynamic.
+    base = idx if is_col else 4 * idx
+    stride = 4 if is_col else 1
+    tb_stride = xs_ub.shape[2]
+    x0 = _vld_soa(xs_ub, step, base, tb_stride)
+    x1 = _vld_soa(xs_ub, step, base + stride, tb_stride)
+    x2 = _vld_soa(xs_ub, step, base + 2 * stride, tb_stride)
+    x3 = _vld_soa(xs_ub, step, base + 3 * stride, tb_stride)
+    inv = _vld_soa(inv_ub, step, idx, tb_stride)
+    proj = S.vmul(_dot4_vmula_soa(g0, x0, g1, x1, g2, x2, g3, x3, d0, d1, mask), inv, mask)
+    g0 = S.vmul(S.vsub(g0, proj, mask), inv, mask)
+    g1 = S.vmul(S.vsub(g1, proj, mask), inv, mask)
+    g2 = S.vmul(S.vsub(g2, proj, mask), inv, mask)
+    g3 = S.vmul(S.vsub(g3, proj, mask), inv, mask)
+
+
+@T.macro
+def _columns_bwd_soa(
+    x00: T.Ref,
+    x01: T.Ref,
+    x02: T.Ref,
+    x03: T.Ref,
+    x10: T.Ref,
+    x11: T.Ref,
+    x12: T.Ref,
+    x13: T.Ref,
+    x20: T.Ref,
+    x21: T.Ref,
+    x22: T.Ref,
+    x23: T.Ref,
+    x30: T.Ref,
+    x31: T.Ref,
+    x32: T.Ref,
+    x33: T.Ref,
+    xs_ub,
+    inv_ub,
+    step,
+    d0: T.Ref,
+    d1: T.Ref,
+    mask,
+):
+    _norm_bwd_4_soa(x00, x10, x20, x30, xs_ub, inv_ub, step, 0, True, d0, d1, mask)
+    _norm_bwd_4_soa(x01, x11, x21, x31, xs_ub, inv_ub, step, 1, True, d0, d1, mask)
+    _norm_bwd_4_soa(x02, x12, x22, x32, xs_ub, inv_ub, step, 2, True, d0, d1, mask)
+    _norm_bwd_4_soa(x03, x13, x23, x33, xs_ub, inv_ub, step, 3, True, d0, d1, mask)
+
+
+@T.macro
+def _softmax_bwd_4_soa(g0: T.Ref, g1: T.Ref, g2: T.Ref, g3: T.Ref, xs_ub, row: int, d0: T.Ref, d1: T.Ref, mask):
+    # Step zero holds the softmax before adding eps.
+    base = 4 * row
+    tb_stride = xs_ub.shape[2]
+    s0 = _vld_soa(xs_ub, 0, base, tb_stride)
+    s1 = _vld_soa(xs_ub, 0, base + 1, tb_stride)
+    s2 = _vld_soa(xs_ub, 0, base + 2, tb_stride)
+    s3 = _vld_soa(xs_ub, 0, base + 3, tb_stride)
+    proj = _dot4_vmula_soa(g0, s0, g1, s1, g2, s2, g3, s3, d0, d1, mask)
+    g0 = S.vmul(S.vsub(g0, proj, mask), s0, mask)
+    g1 = S.vmul(S.vsub(g1, proj, mask), s1, mask)
+    g2 = S.vmul(S.vsub(g2, proj, mask), s2, mask)
+    g3 = S.vmul(S.vsub(g3, proj, mask), s3, mask)
+
+
+@T.macro
+def _save_16_soa(xs_ub, step_idx: int, mask, tb_stride: int, x00, x01, x02, x03, x10, x11, x12, x13, x20, x21, x22, x23, x30, x31, x32, x33):
+    for idx_i, reg in enumerate([x00, x01, x02, x03, x10, x11, x12, x13, x20, x21, x22, x23, x30, x31, x32, x33]):
+        S.vsts(xs_ub[step_idx, idx_i, 0], reg, mask, extent=tb_stride)
+
+
+@T.macro
+def sinkhorn_fwd_tile_soa(in_ub, out_ub, repeat: int, eps: float, token_block_size: int):
+    """Run one ``token_block_size`` 4x4 Sinkhorn forward tile in register-resident SoA layout.
+
+    Shared between ``mhc_sinkhorn_fwd_asc`` and ``mhc_pre_big_fuse_fwd_asc`` so the
+    fused forward path stays bitwise identical to the standalone forward kernel.
+    """
+    assert repeat >= 1, 'Sinkhorn repeat must be positive'
+    assert token_block_size in (4, 8, 16, 32, 64), f'Unsupported token_block_size: {token_block_size}'
+    mask = _soa_mask(token_block_size)
+    one = S.vdup(T.float32(1.0), T.float32, mask)
+
+    x00 = S.alloc_var(T.float32)
+    x01 = S.alloc_var(T.float32)
+    x02 = S.alloc_var(T.float32)
+    x03 = S.alloc_var(T.float32)
+    x10 = S.alloc_var(T.float32)
+    x11 = S.alloc_var(T.float32)
+    x12 = S.alloc_var(T.float32)
+    x13 = S.alloc_var(T.float32)
+    x20 = S.alloc_var(T.float32)
+    x21 = S.alloc_var(T.float32)
+    x22 = S.alloc_var(T.float32)
+    x23 = S.alloc_var(T.float32)
+    x30 = S.alloc_var(T.float32)
+    x31 = S.alloc_var(T.float32)
+    x32 = S.alloc_var(T.float32)
+    x33 = S.alloc_var(T.float32)
+
+    x00, x01, x02, x03, x10, x11, x12, x13, x20, x21, x22, x23, x30, x31, x32, x33 = _load_aos16_to_soa(in_ub, token_block_size)
+
+    # Step 1: Row softmax + eps, then first column normalize
+    _softmax_eps_4_soa(x00, x01, x02, x03, eps, one, mask)
+    _softmax_eps_4_soa(x10, x11, x12, x13, eps, one, mask)
+    _softmax_eps_4_soa(x20, x21, x22, x23, eps, one, mask)
+    _softmax_eps_4_soa(x30, x31, x32, x33, eps, one, mask)
+
+    _norm_4_soa(x00, x10, x20, x30, eps, one, mask)
+    _norm_4_soa(x01, x11, x21, x31, eps, one, mask)
+    _norm_4_soa(x02, x12, x22, x32, eps, one, mask)
+    _norm_4_soa(x03, x13, x23, x33, eps, one, mask)
+
+    # Step 2: repeat - 1 row + column normalize rounds
+    for _step in range(repeat - 1):
+        _norm_4_soa(x00, x01, x02, x03, eps, one, mask)
+        _norm_4_soa(x10, x11, x12, x13, eps, one, mask)
+        _norm_4_soa(x20, x21, x22, x23, eps, one, mask)
+        _norm_4_soa(x30, x31, x32, x33, eps, one, mask)
+
+        _norm_4_soa(x00, x10, x20, x30, eps, one, mask)
+        _norm_4_soa(x01, x11, x21, x31, eps, one, mask)
+        _norm_4_soa(x02, x12, x22, x32, eps, one, mask)
+        _norm_4_soa(x03, x13, x23, x33, eps, one, mask)
+
+    _store_soa_to_aos16(out_ub, token_block_size, x00, x01, x02, x03, x10, x11, x12, x13, x20, x21, x22, x23, x30, x31, x32, x33)
 
 
 @tilelang.jit
@@ -33,30 +376,24 @@ def mhc_sinkhorn_fwd_asc(
     token_block_size: int,
     num_vec_cores: int,
 ):
-    """SimdVF forward: 4 tokens packed per VR (64 fp32 = 4 x 4x4).
-
-    Layout per VR: 4 tokens x 16 elements = 64 fp32.
-    Each VLane (8 fp32) spans 2 rows of the same token:
-      VLane g: token_g/2, rows 2*(g%2) and 2*(g%2)+1, 4 cols each.
-
-    vcgadd/vcgmax operate per VLane (8 fp32). We run them twice with
-    complementary masks ([1,1,1,1,0,0,0,0] and its complement) to
-    separate odd/even rows. Results are merged via vintlv.
-
-    Masks are constructed via vci + vand + vcmps, since CCE pset
-    patterns don't include per-VLane repeating [11110000].
-    """
+    """SimdVF forward 4x4 Sinkhorn in register-resident SoA layout."""
+    assert repeat >= 1, 'Sinkhorn repeat must be positive'
+    assert token_block_size in (4, 8, 16, 32, 64), f'Unsupported token_block_size: {token_block_size}'
     num_tokens = T.dynamic('num_tokens')
-    hidden_size = T.const('hidden_size')
+    rows, cols = T.const('rows, cols')
+    out_rows, out_cols = T.const('out_rows, out_cols')
 
-    comb_res_mix: T.Tensor[(num_tokens, hidden_size, hidden_size), T.float32]
-    comb_res_mix_out: T.Tensor[(num_tokens, hidden_size, hidden_size), T.float32]
+    comb_res_mix: T.Tensor[(num_tokens, rows, cols), T.float32]
+    comb_res_mix_out: T.Tensor[(num_tokens, out_rows, out_cols), T.float32]
+
+    assert rows == 4 and cols == 4, 'Ascend Sinkhorn only supports 4x4 matrices'
+    assert out_rows == 4 and out_cols == 4, 'Ascend Sinkhorn only supports 4x4 matrices'
 
     num_stages = 4
 
     with T.Kernel(num_vec_cores) as core_id:
-        comb_in_ub = T.alloc_shared((token_block_size, hidden_size, hidden_size), T.float32)
-        comb_out_ub = T.alloc_shared((token_block_size, hidden_size, hidden_size), T.float32)
+        comb_in_ub = T.alloc_shared((token_block_size, 4, 4), T.float32)
+        comb_out_ub = T.alloc_shared((token_block_size, 4, 4), T.float32)
         T.annotate_buffer_versions({comb_in_ub: num_stages, comb_out_ub: num_stages})
 
         for pid_x in T.Persistent(
@@ -69,99 +406,7 @@ def mhc_sinkhorn_fwd_asc(
             T.copy(comb_res_mix[token_offset, 0, 0], comb_in_ub)
 
             with T.SimdVF():
-                mask_full = S.pset(32)
-
-                # Construct masks for first/last 4 of each 8-element VLane
-                idx = S.vci(T.int32(0), T.int32)
-                const_7 = S.vdup(T.int32(7), T.int32, mask_full)
-                mod8 = S.vand(idx, const_7, mask_full)
-                # mask_lo: mod8 < 4 → [1,1,1,1,0,0,0,0] per VLane
-                mask_lo = S.vcmps(mod8, T.int32(4), mask_full, 'lt')
-                # mask_hi: mod8 >= 4 → [0,0,0,0,1,1,1,1] per VLane
-                mask_hi = S.vcmps(mod8, T.int32(4), mask_full, 'ge')
-
-                # bcast_idx2: broadcast index for the two vcg results.
-                # rsum_lo[0..7] = [t0_r0, t0_r2, t1_r0, t1_r2, t2_r0, t2_r2, t3_r0, t3_r2]
-                # rsum_hi[0..7] = [t0_r1, t0_r3, t1_r1, t1_r3, t2_r1, t2_r3, t3_r1, t3_r3]
-                # For lane in [0..7]: need rsum_lo/hi[0] (t0 r0/r1)
-                # For lane in [8..15]: need rsum_lo/hi[1] (t0 r2/r3)
-                # For lane in [16..23]: need rsum_lo/hi[2] (t1 r0/r1)
-                # bcast_idx2 = (lane // 16) * 2 + (lane % 16) // 8
-                two = T.int32(2)
-                three = T.int32(3)
-                four = T.int32(4)
-                const_15 = S.vdup(T.int32(15), T.int32, mask_full)
-                token2 = S.vshls(S.vshrs(idx, four, mask_full), T.int32(1), mask_full)
-                local = S.vand(idx, const_15, mask_full)
-                local_div8 = S.vshrs(local, three, mask_full)
-                bcast_idx2 = S.vadd(token2, local_div8, mask_full)
-
-                # t_idx for 4x4 transpose within each 16-element token:
-                # [r][c] at r*4+c, transpose → c*4+r
-                # t_idx = (lane // 16) * 16 + col*4 + row
-                # where col = lane % 4, row = (lane % 16) // 4
-                # token_base_tidx = (lane // 16) * 16 = (lane >> 4) << 4
-                token_base_tidx = S.vshls(S.vshrs(idx, four, mask_full), four, mask_full)
-                col = S.vand(idx, S.vdup(T.int32(3), T.int32, mask_full), mask_full)
-                col4 = S.vshls(col, two, mask_full)
-                t_idx = S.vadd(S.vadd(token_base_tidx, col4, mask_full), S.vshrs(local, two, mask_full), mask_full)
-
-                # Pure SSA style: no alloc_var, each assignment creates a new
-                # Python variable to avoid IR builder CSE issues across loop
-                # iterations. Use Python range() for compile-time unrolling.
-
-                # Load 4 tokens x 16 elements = 64 fp32
-                mat_0 = S.vld(comb_in_ub[0, 0, 0])
-
-                # Step 1: Row softmax + eps
-                rmax_b_0 = S.vsel(
-                    S.vselr(S.vcgmax(mat_0, mask_lo), bcast_idx2),
-                    S.vselr(S.vcgmax(mat_0, mask_hi), bcast_idx2),
-                    mask_lo,
-                )
-                mat_1 = S.vexpdif(mat_0, rmax_b_0, mask_full)
-                rsum_b_0 = S.vsel(
-                    S.vselr(S.vcgadd(mat_1, mask_lo), bcast_idx2),
-                    S.vselr(S.vcgadd(mat_1, mask_hi), bcast_idx2),
-                    mask_lo,
-                )
-                mat_2 = S.vdiv(mat_1, rsum_b_0, mask_full)
-                mat_3 = S.vadds(mat_2, T.float32(eps), mask_full)
-
-                # Step 2: Col normalize (transpose, reduce, normalize, transpose back)
-                tr_0 = S.vselr(mat_3, t_idx)
-                csum_b_0 = S.vsel(
-                    S.vselr(S.vcgadd(tr_0, mask_lo), bcast_idx2),
-                    S.vselr(S.vcgadd(tr_0, mask_hi), bcast_idx2),
-                    mask_lo,
-                )
-                tr_1 = S.vdiv(tr_0, S.vadds(csum_b_0, T.float32(eps), mask_full), mask_full)
-                mat_4 = S.vselr(tr_1, t_idx)
-
-                # Step 3: repeat-1 iterations (Python range() unroll)
-                # Use alloc_var for cur to allow cross-iteration assignment.
-                # Pre-loop uses unique variable names (mat_0..mat_4) to avoid
-                # CSE matching loop body expressions against pre-loop SSA values.
-                cur = S.alloc_var(T.float32)
-                cur = mat_4
-                for _step in range(repeat - 1):
-                    rsum_b = S.vsel(
-                        S.vselr(S.vcgadd(cur, mask_lo), bcast_idx2),
-                        S.vselr(S.vcgadd(cur, mask_hi), bcast_idx2),
-                        mask_lo,
-                    )
-                    cur = S.vdiv(cur, S.vadds(rsum_b, T.float32(eps), mask_full), mask_full)
-
-                    tr = S.vselr(cur, t_idx)
-                    csum_b = S.vsel(
-                        S.vselr(S.vcgadd(tr, mask_lo), bcast_idx2),
-                        S.vselr(S.vcgadd(tr, mask_hi), bcast_idx2),
-                        mask_lo,
-                    )
-                    tr = S.vdiv(tr, S.vadds(csum_b, T.float32(eps), mask_full), mask_full)
-                    cur = S.vselr(tr, t_idx)
-
-                S.vsts(comb_out_ub[0, 0, 0], cur, mask_full)
+                sinkhorn_fwd_tile_soa(comb_in_ub, comb_out_ub, repeat, eps, token_block_size)
 
             T.copy(comb_out_ub, comb_res_mix_out[token_offset, 0, 0])
 
@@ -176,40 +421,49 @@ def mhc_sinkhorn_bwd_asc(
     token_block_size: int,
     num_vec_cores: int,
 ):
-    """SimdVF backward: 8 tokens (2 VRs) per block.
+    """SimdVF backward 4x4 Sinkhorn in register-resident SoA layout.
 
-    Two phases in one SimdVF:
-    1. Forward recompute: softmax + repeat-1 iterations of row/col normalize.
-       Save intermediate x states and sums to UB.
-    2. Backward iteration: reverse 2*repeat-1 steps, loading x_inter and sum
-       from UB, computing grad updates.
-
-    2 VRs are independent (different tokens), so the compiler can interleave
-    their loads and computes to hide vld latency.
-
-    UB layout for intermediate storage (per block of 8 tokens):
-      xs_ub:   (2*repeat, 8, 4, 4) fp32 = 2*repeat * 2048B  (e.g. 40KB for repeat=10)
-      sums_ub: (2*repeat, 8, 4)   fp32 = 2*repeat *  512B  (e.g. 10KB for repeat=10)
-
-    Each VR holds 4 tokens x 16 elements = 64 fp32.
-    VR0 = tokens 0-3 (UB offset 0), VR1 = tokens 4-7 (UB offset 64 fp32 = 256B).
+    Reuse the 16 coordinate registers for gradients after saving the forward
+    iterates and reciprocal normalizers in compact, single-version UB buffers.
     """
+    assert repeat >= 1, 'Sinkhorn repeat must be positive'
+    assert token_block_size in (4, 8, 16, 32, 64), f'Unsupported token_block_size: {token_block_size}'
     num_tokens = T.dynamic('num_tokens')
-    hidden_size = T.const('hidden_size')
+    grad_rows, grad_cols = T.const('grad_rows, grad_cols')
+    rows, cols = T.const('rows, cols')
+    out_rows, out_cols = T.const('out_rows, out_cols')
 
-    grad_output: T.Tensor[(num_tokens, hidden_size, hidden_size), T.float32]
-    x: T.Tensor[(num_tokens, hidden_size, hidden_size), T.float32]
-    grad_input: T.Tensor[(num_tokens, hidden_size, hidden_size), T.float32]
+    grad_output: T.Tensor[(num_tokens, grad_rows, grad_cols), T.float32]
+    x: T.Tensor[(num_tokens, rows, cols), T.float32]
+    grad_input: T.Tensor[(num_tokens, out_rows, out_cols), T.float32]
 
-    num_stages = 3
+    assert grad_rows == 4 and grad_cols == 4, 'Ascend Sinkhorn only supports 4x4 matrices'
+    assert rows == 4 and cols == 4, 'Ascend Sinkhorn only supports 4x4 matrices'
+    assert out_rows == 4 and out_cols == 4, 'Ascend Sinkhorn only supports 4x4 matrices'
+
+    num_stages = _BWD_NUM_STAGES
+    tb_stride, xs_size, inv_size = _sinkhorn_bwd_scratch(token_block_size, repeat)
+    ub_bytes = _sinkhorn_bwd_ub_bytes(token_block_size, repeat)
+    ub_budget = get_max_ub_per_vector_core(use_simt=False)
+    assert ub_bytes <= ub_budget, (
+        f'mhc_sinkhorn_bwd_asc UB usage ({ub_bytes} B) exceeds AIV UB budget ({ub_budget} B) for repeat={repeat}, token_block_size={token_block_size}'
+    )
 
     with T.Kernel(num_vec_cores) as core_id:
-        grad_ub = T.alloc_shared((token_block_size, hidden_size, hidden_size), T.float32)
-        x_ub = T.alloc_shared((token_block_size, hidden_size, hidden_size), T.float32)
-        out_ub = T.alloc_shared((token_block_size, hidden_size, hidden_size), T.float32)
-        xs_ub = T.alloc_shared((repeat * 2, token_block_size, hidden_size, hidden_size), T.float32)
-        sums_ub = T.alloc_shared((repeat * 2, token_block_size, hidden_size, hidden_size), T.float32)
-        T.annotate_buffer_versions({grad_ub: num_stages, x_ub: num_stages, out_ub: num_stages})
+        grad_ub = T.alloc_shared((token_block_size, 4, 4), T.float32)
+        x_ub = T.alloc_shared((token_block_size, 4, 4), T.float32)
+        out_ub = T.alloc_shared((token_block_size, 4, 4), T.float32)
+        xs_raw_ub = T.alloc_shared((xs_size,), T.float32)
+        inv_raw_ub = T.alloc_shared((inv_size,), T.float32)
+        T.annotate_buffer_versions(
+            {
+                grad_ub: num_stages,
+                x_ub: num_stages,
+                out_ub: num_stages,
+            }
+        )
+        xs_ub = T.Tensor((repeat * 2, 16, tb_stride), T.float32, data=xs_raw_ub.data, scope='shared.dyn')
+        inv_sums_ub = T.Tensor((repeat * 2, 4, tb_stride), T.float32, data=inv_raw_ub.data, scope='shared.dyn')
 
         for pid_x in T.Persistent(
             [T.ceildiv(num_tokens, token_block_size)],
@@ -222,168 +476,92 @@ def mhc_sinkhorn_bwd_asc(
             T.copy(x[token_offset, 0, 0], x_ub)
 
             with T.SimdVF():
-                mask_full = S.pset(32)
+                mask = _soa_mask(token_block_size)
+                one = S.vdup(T.float32(1.0), T.float32, mask)
 
-                # --- Precompute index VRs (shared across both VRs) ---
-                idx = S.vci(T.int32(0), T.int32)
-                const_7 = S.vdup(T.int32(7), T.int32, mask_full)
-                mod8 = S.vand(idx, const_7, mask_full)
-                mask_lo = S.vcmps(mod8, T.int32(4), mask_full, 'lt')
-                mask_hi = S.vcmps(mod8, T.int32(4), mask_full, 'ge')
-                two = T.int32(2)
-                three = T.int32(3)
-                four = T.int32(4)
-                const_15 = S.vdup(T.int32(15), T.int32, mask_full)
-                token2 = S.vshls(S.vshrs(idx, four, mask_full), T.int32(1), mask_full)
-                local = S.vand(idx, const_15, mask_full)
-                local_div8 = S.vshrs(local, three, mask_full)
-                bcast_idx2 = S.vadd(token2, local_div8, mask_full)
-                token_base_tidx = S.vshls(S.vshrs(idx, four, mask_full), four, mask_full)
-                col = S.vand(idx, S.vdup(T.int32(3), T.int32, mask_full), mask_full)
-                col4 = S.vshls(col, two, mask_full)
-                t_idx = S.vadd(S.vadd(token_base_tidx, col4, mask_full), S.vshrs(local, two, mask_full), mask_full)
-
-                # Helpers are module-level _row_reduce / _col_reduce, called
-                # with precomputed mask/index VRs as closure args.
-
-                # VR1 starts at token 4 (4 tokens per VR)
-                vr1_tok = 4
+                x00 = S.alloc_var(T.float32)
+                x01 = S.alloc_var(T.float32)
+                x02 = S.alloc_var(T.float32)
+                x03 = S.alloc_var(T.float32)
+                x10 = S.alloc_var(T.float32)
+                x11 = S.alloc_var(T.float32)
+                x12 = S.alloc_var(T.float32)
+                x13 = S.alloc_var(T.float32)
+                x20 = S.alloc_var(T.float32)
+                x21 = S.alloc_var(T.float32)
+                x22 = S.alloc_var(T.float32)
+                x23 = S.alloc_var(T.float32)
+                x30 = S.alloc_var(T.float32)
+                x31 = S.alloc_var(T.float32)
+                x32 = S.alloc_var(T.float32)
+                x33 = S.alloc_var(T.float32)
 
                 # ==================== Phase 1: Forward recompute ====================
-                # Load both VRs
-                x0_0 = S.vld(x_ub[0, 0, 0])  # VR0: tokens 0-3
-                x1_0 = S.vld(x_ub[vr1_tok, 0, 0])  # VR1: tokens 4-7
+                x00, x01, x02, x03, x10, x11, x12, x13, x20, x21, x22, x23, x30, x31, x32, x33 = _load_aos16_to_soa(x_ub, token_block_size)
 
-                # Softmax + eps
-                rmax0_b = _row_max(x0_0, mask_lo, mask_hi, bcast_idx2)
-                rmax1_b = _row_max(x1_0, mask_lo, mask_hi, bcast_idx2)
-                x0_1 = S.alloc_var(T.float32)
-                x1_1 = S.alloc_var(T.float32)
-                x0_1 = S.vexpdif(x0_0, rmax0_b, mask_full)
-                x1_1 = S.vexpdif(x1_0, rmax1_b, mask_full)
-                rsum0_b = _row_reduce(x0_1, mask_lo, mask_hi, bcast_idx2)
-                rsum1_b = _row_reduce(x1_1, mask_lo, mask_hi, bcast_idx2)
-                x0_2 = S.vdiv(x0_1, rsum0_b, mask_full)
-                x1_2 = S.vdiv(x1_1, rsum1_b, mask_full)
-                x0_3 = S.vadds(x0_2, T.float32(eps), mask_full)
-                x1_3 = S.vadds(x1_2, T.float32(eps), mask_full)
+                _softmax_4_soa(x00, x01, x02, x03, one, mask)
+                _softmax_4_soa(x10, x11, x12, x13, one, mask)
+                _softmax_4_soa(x20, x21, x22, x23, one, mask)
+                _softmax_4_soa(x30, x31, x32, x33, one, mask)
+                _save_16_soa(xs_ub, 0, mask, tb_stride, x00, x01, x02, x03, x10, x11, x12, x13, x20, x21, x22, x23, x30, x31, x32, x33)
 
-                # Save xs[0] = softmax(x) (before +eps)
-                S.vsts(xs_ub[0, 0, 0, 0], x0_2, mask_full)
-                S.vsts(xs_ub[0, vr1_tok, 0, 0], x1_2, mask_full)
-                # Save xs[1] = softmax(x) + eps
-                S.vsts(xs_ub[1, 0, 0, 0], x0_3, mask_full)
-                S.vsts(xs_ub[1, vr1_tok, 0, 0], x1_3, mask_full)
+                _add_eps_4_soa(x00, x01, x02, x03, eps, mask)
+                _add_eps_4_soa(x10, x11, x12, x13, eps, mask)
+                _add_eps_4_soa(x20, x21, x22, x23, eps, mask)
+                _add_eps_4_soa(x30, x31, x32, x33, eps, mask)
+                _save_16_soa(xs_ub, 1, mask, tb_stride, x00, x01, x02, x03, x10, x11, x12, x13, x20, x21, x22, x23, x30, x31, x32, x33)
 
-                # First col normalize
-                tr0_0, csum0_b = _col_reduce(x0_3, mask_lo, mask_hi, bcast_idx2, t_idx)
-                tr1_0, csum1_b = _col_reduce(x1_3, mask_lo, mask_hi, bcast_idx2, t_idx)
-                # Save sums[1] = col_sum (transpose back to original layout for bwd)
-                csum0_b_t = S.vselr(csum0_b, t_idx)
-                csum1_b_t = S.vselr(csum1_b, t_idx)
-                S.vsts(sums_ub[1, 0, 0, 0], csum0_b_t, mask_full)
-                S.vsts(sums_ub[1, vr1_tok, 0, 0], csum1_b_t, mask_full)
-                tr0_1 = S.vdiv(tr0_0, S.vadds(csum0_b, T.float32(eps), mask_full), mask_full)
-                tr1_1 = S.vdiv(tr1_0, S.vadds(csum1_b, T.float32(eps), mask_full), mask_full)
-                x0_4 = S.vselr(tr0_1, t_idx)
-                x1_4 = S.vselr(tr1_1, t_idx)
-
-                # repeat-1 iterations of row + col normalize
-                # Use alloc_var for loop-carried variables + Python range() unroll
-                cur0 = S.alloc_var(T.float32)
-                cur1 = S.alloc_var(T.float32)
-                cur0 = x0_4
-                cur1 = x1_4
+                ic0 = _norm_4_with_inv_soa(x00, x10, x20, x30, eps, one, mask)
+                ic1 = _norm_4_with_inv_soa(x01, x11, x21, x31, eps, one, mask)
+                ic2 = _norm_4_with_inv_soa(x02, x12, x22, x32, eps, one, mask)
+                ic3 = _norm_4_with_inv_soa(x03, x13, x23, x33, eps, one, mask)
+                for c, ic in enumerate([ic0, ic1, ic2, ic3]):
+                    S.vsts(inv_sums_ub[1, c, 0], ic, mask, extent=tb_stride)
 
                 for step in range(repeat - 1):
                     s_row = (step + 1) * 2
-                    s_col = (step + 1) * 2 + 1
+                    s_col = s_row + 1
 
-                    # Row normalize
-                    rsum0_b = _row_reduce(cur0, mask_lo, mask_hi, bcast_idx2)
-                    rsum1_b = _row_reduce(cur1, mask_lo, mask_hi, bcast_idx2)
-                    S.vsts(sums_ub[s_row, 0, 0, 0], rsum0_b, mask_full)
-                    S.vsts(sums_ub[s_row, vr1_tok, 0, 0], rsum1_b, mask_full)
-                    S.vsts(xs_ub[s_row, 0, 0, 0], cur0, mask_full)
-                    S.vsts(xs_ub[s_row, vr1_tok, 0, 0], cur1, mask_full)
-                    cur0 = S.vdiv(cur0, S.vadds(rsum0_b, T.float32(eps), mask_full), mask_full)
-                    cur1 = S.vdiv(cur1, S.vadds(rsum1_b, T.float32(eps), mask_full), mask_full)
+                    _save_16_soa(xs_ub, s_row, mask, tb_stride, x00, x01, x02, x03, x10, x11, x12, x13, x20, x21, x22, x23, x30, x31, x32, x33)
+                    ir0 = _norm_4_with_inv_soa(x00, x01, x02, x03, eps, one, mask)
+                    ir1 = _norm_4_with_inv_soa(x10, x11, x12, x13, eps, one, mask)
+                    ir2 = _norm_4_with_inv_soa(x20, x21, x22, x23, eps, one, mask)
+                    ir3 = _norm_4_with_inv_soa(x30, x31, x32, x33, eps, one, mask)
+                    for r, ir in enumerate([ir0, ir1, ir2, ir3]):
+                        S.vsts(inv_sums_ub[s_row, r, 0], ir, mask, extent=tb_stride)
 
-                    # Col normalize
-                    tr0, csum0_b = _col_reduce(cur0, mask_lo, mask_hi, bcast_idx2, t_idx)
-                    tr1, csum1_b = _col_reduce(cur1, mask_lo, mask_hi, bcast_idx2, t_idx)
-                    csum0_b_t = S.vselr(csum0_b, t_idx)
-                    csum1_b_t = S.vselr(csum1_b, t_idx)
-                    S.vsts(sums_ub[s_col, 0, 0, 0], csum0_b_t, mask_full)
-                    S.vsts(sums_ub[s_col, vr1_tok, 0, 0], csum1_b_t, mask_full)
-                    S.vsts(xs_ub[s_col, 0, 0, 0], cur0, mask_full)
-                    S.vsts(xs_ub[s_col, vr1_tok, 0, 0], cur1, mask_full)
-                    tr0 = S.vdiv(tr0, S.vadds(csum0_b, T.float32(eps), mask_full), mask_full)
-                    tr1 = S.vdiv(tr1, S.vadds(csum1_b, T.float32(eps), mask_full), mask_full)
-                    cur0 = S.vselr(tr0, t_idx)
-                    cur1 = S.vselr(tr1, t_idx)
+                    _save_16_soa(xs_ub, s_col, mask, tb_stride, x00, x01, x02, x03, x10, x11, x12, x13, x20, x21, x22, x23, x30, x31, x32, x33)
+                    ic0 = _norm_4_with_inv_soa(x00, x10, x20, x30, eps, one, mask)
+                    ic1 = _norm_4_with_inv_soa(x01, x11, x21, x31, eps, one, mask)
+                    ic2 = _norm_4_with_inv_soa(x02, x12, x22, x32, eps, one, mask)
+                    ic3 = _norm_4_with_inv_soa(x03, x13, x23, x33, eps, one, mask)
+                    for c, ic in enumerate([ic0, ic1, ic2, ic3]):
+                        S.vsts(inv_sums_ub[s_col, c, 0], ic, mask, extent=tb_stride)
 
                 # ==================== Phase 2: Backward iteration ====================
-                # Ensure all Phase 1 stores are visible before Phase 2 loads
                 S.mem_bar('VST_VLD')
 
-                # Load grad for both VRs
-                g0 = S.alloc_var(T.float32)
-                g1 = S.alloc_var(T.float32)
-                g0 = S.vld(grad_ub[0, 0, 0])
-                g1 = S.vld(grad_ub[vr1_tok, 0, 0])
+                x00, x01, x02, x03, x10, x11, x12, x13, x20, x21, x22, x23, x30, x31, x32, x33 = _load_aos16_to_soa(grad_ub, token_block_size)
+                d0 = S.alloc_var(T.float32)
+                d1 = S.alloc_var(T.float32)
 
-                for inv_step in range(2 * repeat - 1):
-                    s_idx = 2 * repeat - 1 - inv_step
-                    # Load x_inter and sum from UB
-                    xi0 = S.vld(xs_ub[s_idx, 0, 0, 0])
-                    xi1 = S.vld(xs_ub[s_idx, vr1_tok, 0, 0])
-                    sm0 = S.vld(sums_ub[s_idx, 0, 0, 0])
-                    sm1 = S.vld(sums_ub[s_idx, vr1_tok, 0, 0])
+                for pair in range(repeat - 1):
+                    s_c = 2 * repeat - 1 - 2 * pair
+                    _columns_bwd_soa(
+                        x00, x01, x02, x03, x10, x11, x12, x13, x20, x21, x22, x23, x30, x31, x32, x33, xs_ub, inv_sums_ub, s_c, d0, d1, mask
+                    )
+                    s_r = s_c - 1
+                    _norm_bwd_4_soa(x00, x01, x02, x03, xs_ub, inv_sums_ub, s_r, 0, False, d0, d1, mask)
+                    _norm_bwd_4_soa(x10, x11, x12, x13, xs_ub, inv_sums_ub, s_r, 1, False, d0, d1, mask)
+                    _norm_bwd_4_soa(x20, x21, x22, x23, xs_ub, inv_sums_ub, s_r, 2, False, d0, d1, mask)
+                    _norm_bwd_4_soa(x30, x31, x32, x33, xs_ub, inv_sums_ub, s_r, 3, False, d0, d1, mask)
 
-                    if inv_step % 2 == 0:
-                        # Col normalize backward:
-                        # temp = grad * x_inter
-                        # col_sum2 = sum(temp, dim=1)  → need col_reduce
-                        # col_sum2 /= sum + eps
-                        # grad = (grad - col_sum2) / (sum + eps)
-                        temp0 = S.vmul(g0, xi0, mask_full)
-                        temp1 = S.vmul(g1, xi1, mask_full)
-                        _, cs2_0_b = _col_reduce(temp0, mask_lo, mask_hi, bcast_idx2, t_idx)
-                        _, cs2_1_b = _col_reduce(temp1, mask_lo, mask_hi, bcast_idx2, t_idx)
-                        # cs2 is in transposed layout — transpose back to original
-                        cs2_0_b = S.vselr(cs2_0_b, t_idx)
-                        cs2_1_b = S.vselr(cs2_1_b, t_idx)
-                        cs2_0_b = S.vdiv(cs2_0_b, S.vadds(sm0, T.float32(eps), mask_full), mask_full)
-                        cs2_1_b = S.vdiv(cs2_1_b, S.vadds(sm1, T.float32(eps), mask_full), mask_full)
-                        g0 = S.vdiv(S.vsub(g0, cs2_0_b, mask_full), S.vadds(sm0, T.float32(eps), mask_full), mask_full)
-                        g1 = S.vdiv(S.vsub(g1, cs2_1_b, mask_full), S.vadds(sm1, T.float32(eps), mask_full), mask_full)
-                    else:
-                        # Row normalize backward:
-                        # temp = grad * x_inter
-                        # row_sum2 = sum(temp, dim=2)  → row_reduce
-                        # row_sum2 /= sum + eps
-                        # grad = (grad - row_sum2) / (sum + eps)
-                        temp0 = S.vmul(g0, xi0, mask_full)
-                        temp1 = S.vmul(g1, xi1, mask_full)
-                        rs2_0_b = _row_reduce(temp0, mask_lo, mask_hi, bcast_idx2)
-                        rs2_1_b = _row_reduce(temp1, mask_lo, mask_hi, bcast_idx2)
-                        rs2_0_b = S.vdiv(rs2_0_b, S.vadds(sm0, T.float32(eps), mask_full), mask_full)
-                        rs2_1_b = S.vdiv(rs2_1_b, S.vadds(sm1, T.float32(eps), mask_full), mask_full)
-                        g0 = S.vdiv(S.vsub(g0, rs2_0_b, mask_full), S.vadds(sm0, T.float32(eps), mask_full), mask_full)
-                        g1 = S.vdiv(S.vsub(g1, rs2_1_b, mask_full), S.vadds(sm1, T.float32(eps), mask_full), mask_full)
+                _columns_bwd_soa(x00, x01, x02, x03, x10, x11, x12, x13, x20, x21, x22, x23, x30, x31, x32, x33, xs_ub, inv_sums_ub, 1, d0, d1, mask)
+                _softmax_bwd_4_soa(x00, x01, x02, x03, xs_ub, 0, d0, d1, mask)
+                _softmax_bwd_4_soa(x10, x11, x12, x13, xs_ub, 1, d0, d1, mask)
+                _softmax_bwd_4_soa(x20, x21, x22, x23, xs_ub, 2, d0, d1, mask)
+                _softmax_bwd_4_soa(x30, x31, x32, x33, xs_ub, 3, d0, d1, mask)
 
-                # Final step: grad = (grad - row_sum(grad * x_inter)) * x_inter
-                xi0 = S.vld(xs_ub[0, 0, 0, 0])
-                xi1 = S.vld(xs_ub[0, vr1_tok, 0, 0])
-                temp0 = S.vmul(g0, xi0, mask_full)
-                temp1 = S.vmul(g1, xi1, mask_full)
-                rs0_b = _row_reduce(temp0, mask_lo, mask_hi, bcast_idx2)
-                rs1_b = _row_reduce(temp1, mask_lo, mask_hi, bcast_idx2)
-                g0 = S.vmul(S.vsub(g0, rs0_b, mask_full), xi0, mask_full)
-                g1 = S.vmul(S.vsub(g1, rs1_b, mask_full), xi1, mask_full)
-
-                S.vsts(out_ub[0, 0, 0], g0, mask_full)
-                S.vsts(out_ub[vr1_tok, 0, 0], g1, mask_full)
+                _store_soa_to_aos16(out_ub, token_block_size, x00, x01, x02, x03, x10, x11, x12, x13, x20, x21, x22, x23, x30, x31, x32, x33)
 
             T.copy(out_ub, grad_input[token_offset, 0, 0])
