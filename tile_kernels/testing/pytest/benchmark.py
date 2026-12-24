@@ -772,12 +772,13 @@ def benchmark_record(request):
         # Per-test regression warning
         if baselines and key in baselines:
             baseline_us = baselines[key]['time_us']
-            ratio = time_us / baseline_us
-            delta_us = time_us - baseline_us
+            current_us = record['time_us']
+            ratio = current_us / baseline_us
+            delta_us = current_us - baseline_us
             if ratio > 1.0 + threshold and delta_us >= min_delta_us:
                 warnings.warn(
                     f'PERFORMANCE REGRESSION: {key} is {ratio:.2f}x slower than baseline '
-                    f'({time_us:.1f} us vs {baseline_us:.1f} us, threshold={threshold:.0%})',
+                    f'({current_us:.1f} us vs {baseline_us:.1f} us, threshold={threshold:.0%})',
                     stacklevel=2,
                 )
 
