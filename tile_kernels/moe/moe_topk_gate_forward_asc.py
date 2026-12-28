@@ -21,6 +21,7 @@ def get_moe_topk_gate_forward_kernel_asc(
     bias_exists: bool, image_token_mask_exists: bool,
     force_random_exists: bool, scores_exists: bool,
     num_vec_cores: int,
+    use_overflow_safe_seed: bool = True,
 ):  # fmt: off
     num_stages = 2
     vector_length = 64  # SIMD vector length (float32 lanes per vreg)
@@ -254,10 +255,24 @@ def get_moe_topk_gate_forward_kernel_asc(
                                 topk_idx_var = num_routed_experts + lane_idx - num_topk
                             if to_physical_map_exists:
                                 if lane_idx < num_physical_topk:
-                                    seed = ep_rank + (row_start + row) * large_prime_number
                                     duplicate_idx = T.alloc_var(T.int32, init=0)
                                     if num_duplicate_experts > 1:
-                                        duplicate_idx = T.truncmod(seed, count_ub[topk_idx_var])
+                                        if not use_overflow_safe_seed:
+                                            seed = ep_rank + (row_start + row) * large_prime_number
+                                            duplicate_idx = T.truncmod(seed, count_ub[topk_idx_var])
+                                        else:
+                                            num_duplicates = count_ub[topk_idx_var]
+                                            if num_duplicate_experts <= 65536:
+                                                # Exact 32-bit modular reduction avoids slow int64 modulo on Ascend SIMT;
+                                                # (d - 1) + (d - 1) * 23333 <= 1.53e9 < INT32_MAX for all d <= 65536.
+                                                duplicate_idx = T.truncmod(
+                                                    T.truncmod(ep_rank, num_duplicates)
+                                                    + T.truncmod(row_start + row, num_duplicates) * large_prime_number,
+                                                    num_duplicates,
+                                                )
+                                            else:
+                                                seed = T.cast(ep_rank, T.int64) + T.cast(row_start + row, T.int64) * T.int64(large_prime_number)
+                                                duplicate_idx = T.cast(T.truncmod(seed, T.cast(num_duplicates, T.int64)), T.int32)
                                     topk_idx_var = map_ub[topk_idx_var, duplicate_idx]
                     if lane_idx < num_physical_topk:
                         out_idx_ub[row, lane_idx * 2] = topk_idx_var

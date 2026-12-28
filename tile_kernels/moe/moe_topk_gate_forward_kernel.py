@@ -116,6 +116,11 @@ def moe_topk_gate_forward(
     if is_ascend():
         from tile_kernels.moe.moe_topk_gate_forward_asc import get_moe_topk_gate_forward_kernel_asc
 
+        use_overflow_safe_seed = (
+            to_physical_map is not None
+            and to_physical_map.size(1) > 1
+            and ep_rank + (num_tokens - 1) * 23333 > (1 << 31) - 1
+        )
         kernel = get_moe_topk_gate_forward_kernel_asc(
             num_topk,
             num_routed_experts,
@@ -126,6 +131,7 @@ def moe_topk_gate_forward(
             bias_exists, image_token_mask_exists,
             force_random is not None, scores is not None,
             get_num_vec_cores(),
+            use_overflow_safe_seed=use_overflow_safe_seed,
         )  # fmt: off
     else:
         kernel = get_moe_topk_gate_forward_kernel_cuda(
