@@ -276,6 +276,47 @@ def test_moe_topk_gate_forward(params):
         )
 
 
+@pytest.mark.parametrize(
+    ('num_tokens', 'ep_rank'),
+    [
+        (92037, 0),      # max token_idx=92036: exact non-overflow boundary (ep_rank=0)
+        (92038, 0),      # max token_idx=92037: first signed int32 overflow boundary
+        (92037, 30993),  # ep_rank-shifted signed int32 overflow boundary
+    ],
+)
+def test_moe_topk_gate_forward_physical_map_seed_no_int32_overflow(num_tokens: int, ep_rank: int):
+    num_routed_experts, num_topk, max_dup = 64, 8, 3
+    dev = get_device()
+    base = torch.arange(num_routed_experts, dtype=torch.float32, device=dev) * 0.25
+    logits = base.unsqueeze(0).expand(num_tokens, num_routed_experts).contiguous()
+    to_physical_map = torch.arange(num_routed_experts * max_dup, dtype=torch.int32, device=dev).view(num_routed_experts, max_dup)
+    logical_count = torch.full((num_routed_experts,), max_dup, dtype=torch.int32, device=dev)
+
+    topk_idx, topk_weights = tile_kernels.moe.moe_topk_gate_forward(
+        logits,
+        num_topk=num_topk,
+        use_shared_as_routed=False,
+        num_shared_experts=0,
+        routed_scaling_factor=1.0,
+        ep_rank=ep_rank,
+        to_physical_map=to_physical_map,
+        logical_count=logical_count,
+    )
+    topk_idx_ref, topk_weights_ref = torch_moe_topk_gate_forward(
+        logits,
+        num_topk=num_topk,
+        use_shared_as_routed=False,
+        num_shared_experts=0,
+        routed_scaling_factor=1.0,
+        ep_rank=ep_rank,
+        scoring_func='sqrtsoftplus',
+        to_physical_map=to_physical_map,
+        logical_count=logical_count,
+    )
+    assert torch.equal(topk_idx, topk_idx_ref)
+    assert_equal(topk_weights, topk_weights_ref)
+
+
 def generate_benchmark_func(params):
     num_tokens, num_padded_tokens = params['num_tokens'], params['num_padded_tokens']
     num_routed_experts = params['num_routed_experts']

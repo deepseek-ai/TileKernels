@@ -280,7 +280,8 @@ def get_moe_topk_gate_forward_kernel_cuda(
             if to_physical_map_exists and lane_idx < num_physical_topk:
                 logical_expert_idx = topk_idx_var
                 num_duplicates = logical_count[logical_expert_idx]
-                duplicate_idx = (ep_rank + global_token_idx * large_prime_number) % num_duplicates
+                seed = T.cast(ep_rank, T.int64) + T.cast(global_token_idx, T.int64) * T.int64(large_prime_number)
+                duplicate_idx = T.cast(seed % T.cast(num_duplicates, T.int64), T.int32)
                 topk_idx_var = to_physical_map[logical_expert_idx, duplicate_idx]
 
             if lane_idx < num_physical_topk:
