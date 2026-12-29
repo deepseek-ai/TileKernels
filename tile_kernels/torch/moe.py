@@ -46,6 +46,6 @@ def normalize_weight(topk_weights: torch.Tensor) -> tuple[torch.Tensor, torch.Te
         shape ``(num_tokens,)`` and *normalized_weights* has the same shape as
         the input.
     """
-    denominator = torch.sum(topk_weights, dim=1)
+    denominator = torch.sum(topk_weights, dim=1) + 1e-20
     normalized_weights = topk_weights / denominator.unsqueeze(1)
     return denominator, normalized_weights
